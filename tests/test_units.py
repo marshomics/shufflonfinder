@@ -282,6 +282,24 @@ def test_seed_only_pairs_seed_the_core_but_are_not_reported():
     assert list(sites_df.sort_values("SiteStart")["Strand"]) == [st for _, _, st in sites]
 
 
+def test_clusters_resolving_to_the_same_sites_are_merged():
+    seq, sites = synthetic_shufflon()
+    rows = [
+        pair_row(seq, sites[0][:2], sites[1][:2], cluster="S_cluster_1"),
+        pair_row(seq, (sites[0][0], sites[0][0] + 13), (sites[1][1] - 13, sites[1][1]), cluster="S_cluster_1"),
+        pair_row(seq, sites[5][:2], sites[6][:2], cluster="S_cluster_2"),
+        pair_row(seq, (sites[5][0], sites[5][0] + 13), (sites[6][1] - 13, sites[6][1]), cluster="S_cluster_2"),
+    ]
+    ir_df, sites_df = step_phava.refine_sfx_sites(pd.DataFrame(rows), {"S": {"c1": seq}})
+    assert set(ir_df["cluster_id"]) == {"S_cluster_1"}
+    assert set(sites_df["cluster_id"]) == {"S_cluster_1"}
+    assert len(sites_df) == 7
+    assert sites_df[["SiteStart", "SiteStop"]].drop_duplicates().shape[0] == 7
+    # sites covered by arms of either original cluster are flagged
+    flags = list(sites_df.sort_values("SiteStart")["in_einverted_arm"])
+    assert flags == [True, True, False, False, False, True, True]
+
+
 def test_sequences_are_looked_up_per_sample():
     seq_a, sites_a = synthetic_shufflon(seed=1)
     seq_b, sites_b = synthetic_shufflon(seed=2, flank=900)

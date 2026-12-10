@@ -1238,6 +1238,9 @@ def refine_sfx_sites(
 
     site_rows = []
     all_extended: set = set()
+    # (sample, contig, canonical core) -> [(cluster_id, set of site intervals)]
+    resolved: dict[tuple[str, str, str], list[tuple[str, set]]] = {}
+    merged_into: dict[str, str] = {}
 
     for cluster_id, cluster in ir_df.groupby("cluster_id", sort=False):
         sample_id = cluster["sample_id"].iloc[0]
@@ -1329,12 +1332,43 @@ def refine_sfx_sites(
             core = _reverse_complement(core)
             hits = [(s, e, "+" if st == "-" else "-") for s, e, st in hits]
 
+        # Two candidate clusters can resolve to the same sites (the IR
+        # pairs of one shufflon may be more than --cluster-distance
+        # apart).  Merge them so that the locus is reported once.
+        key = (sample_id, contig, _canonical(core))
+        intervals = {(s, e) for s, e, _ in hits}
+        target = None
+        for other_id, other_intervals in resolved.get(key, []):
+            if intervals & other_intervals:
+                target = other_id
+                other_intervals |= intervals
+                break
+        if target is not None:
+            merged_into[cluster_id] = target
+            known = {
+                (r["SiteStart"], r["SiteStop"]) for r in site_rows
+                if r["cluster_id"] == target
+            }
+            hits = [h for h in hits if (h[0], h[1]) not in known]
+            for r in site_rows:
+                if r["cluster_id"] == target and any(
+                    r["SiteStart"] < ae and r["SiteStop"] > as_ for as_, ae in arm_spans
+                ):
+                    r["in_einverted_arm"] = True
+            logger.info(
+                "Cluster %s resolves to the same sites as %s; merged",
+                cluster_id, target,
+            )
+        else:
+            resolved.setdefault(key, []).append((cluster_id, intervals))
+        site_cluster_id = target or cluster_id
+
         for s, e, strand in hits:
             in_arm = any(s < ae and e > as_ for as_, ae in arm_spans)
             site_rows.append({
                 "sample_id": sample_id,
                 "IR_Chr": contig,
-                "cluster_id": cluster_id,
+                "cluster_id": site_cluster_id,
                 "SiteStart": s,
                 "SiteStop": e,
                 "Strand": strand,
@@ -1353,6 +1387,10 @@ def refine_sfx_sites(
             "%d recognition site(s), %d of them outside any reported einverted arm",
             cluster_id, core, len(core), support, len(cluster), len(hits), n_new,
         )
+
+    if merged_into:
+        ir_df = ir_df.copy()
+        ir_df["cluster_id"] = ir_df["cluster_id"].replace(merged_into)
 
     # Seed-only pairs have served their purpose (clustering and core
     # derivation) and are not reported.
