@@ -645,6 +645,28 @@ def _site_junctions(site_features: list[Feature], max_gap: int = 20) -> int:
     return n
 
 
+def _sites_form_segments(
+    site_features: list[Feature],
+    junction_gap: int = 20,
+    min_segment_bp: int = 100,
+) -> bool:
+    """True when every gap between consecutive recognition sites is either
+    a junction (<= ``junction_gap`` bp) or a segment (>= ``min_segment_bp``).
+
+    In the seven IncI1/IncI2/IncK shufflons examined (R64, TP114, R721,
+    ColIb-P9, R621a, pCT, pHNSHP45) every gap is 8 bp or >= 314 bp.
+    Arrays of short interspersed repeats (e.g. the dRS3/Correia-type
+    repeats of Neisseria) share a core and occur in both orientations
+    too, but their copies are 9-140 bp apart.
+    """
+    sites = sorted(site_features, key=lambda f: f.start)
+    for left, right in zip(sites, sites[1:]):
+        gap = right.start - left.end
+        if junction_gap < gap < min_segment_bp:
+            return False
+    return True
+
+
 def _shufflon_evidence(
     ir_features: list[Feature],
     site_features: list[Feature] | None = None,
@@ -652,6 +674,7 @@ def _shufflon_evidence(
     min_sites: int = 3,
     site_junction_gap: int = 20,
     legacy_min_pairs: int = 3,
+    min_segment_bp: int = 100,
 ) -> str:
     """Decide whether a cluster has shufflon-like organisation.
 
@@ -663,14 +686,17 @@ def _shufflon_evidence(
 
       * at least ``min_sites`` recognition sites sharing the core,
       * sites present in both orientations (so that more than one
-        inversion is possible), and
+        inversion is possible),
       * at least one junction, i.e. two adjacent sites in opposite
         orientation within ``site_junction_gap`` bp.  Contiguous
         invertible segments separated only by a pair of back-to-back
         sites are the defining architecture of R64-type shufflons, and
         this requirement separates them from unrelated repeats that
         merely share a sequence (e.g. terminal inverted repeats of
-        neighbouring insertion elements).
+        neighbouring insertion elements), and
+      * every gap between consecutive sites is either such a junction
+        or a segment of at least ``min_segment_bp`` (see
+        :func:`_sites_form_segments`).
 
     Arm-based fallback (no shared core found): at least
     ``legacy_min_pairs`` complete IR pairs and at least two positions
@@ -686,6 +712,7 @@ def _shufflon_evidence(
             len(site_features) >= min_sites
             and mixed
             and _site_junctions(site_features, site_junction_gap) >= 1
+            and _sites_form_segments(site_features, site_junction_gap, min_segment_bp)
         ):
             return "sites"
 
@@ -757,7 +784,8 @@ def extract_shufflon_windows(
       * Shufflon-like -- at least *min_sites* recognition sites sharing a
         conserved core, in both orientations, with at least one junction
         of two adjacent opposite-orientation sites within
-        *site_junction_gap* bp (the R64 / TP114 organisation).  When no
+        *site_junction_gap* bp, and every other gap between consecutive
+        sites at least 100 bp (the R64 / TP114 organisation).  When no
         shared core was found, the arm-based fallback applies: at least
         ``max(3, min_ir_pairs)`` complete IR pairs and two or more
         positions where consecutive arms lie within *shufflon_max_gap*

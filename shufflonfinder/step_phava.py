@@ -233,6 +233,63 @@ def merge_einverted_results(
     return merged
 
 
+def _to_forward_coords(
+    ir: tuple[str, int, int, int, int],
+    seq_len: int,
+) -> tuple[str, int, int, int, int]:
+    """Convert an IR found on the reverse-complemented sequence to
+    forward-strand coordinates (0-based half-open)."""
+    chrom, ls, le, rs, re_ = ir
+    return (chrom, seq_len - re_, seq_len - rs, seq_len - le, seq_len - ls)
+
+
+def einverted_both_orientations(
+    fasta_path: str,
+    out_dir: str,
+    cpus: int = 4,
+) -> list[tuple[str, int, int, int, int]]:
+    """Run einverted on a FASTA and on its reverse complement; pool the hits.
+
+    einverted does not report the same set of inverted repeats for a
+    sequence and for its reverse complement (on plasmid R64 it reports
+    four pairs within the shufflon in one orientation and two in the
+    other).  Detection must not depend on which strand of a replicon
+    happens to be in the input file, so both orientations are searched
+    and the hits pooled, with coordinate-based deduplication.
+
+    Returns coordinate tuples on the forward strand, sorted.
+    """
+    sequences = parse_fasta_file(fasta_path)
+
+    rc_dir = ensure_dir(os.path.join(out_dir, "intermediate", "revcomp"))
+    rc_fasta = os.path.join(rc_dir, "flanking_revcomp.fasta")
+    with open(rc_fasta, "w") as fh:
+        for seq_id, seq in sequences.items():
+            rc = seq[::-1].translate(str.maketrans("ACGTacgtNn", "TGCAtgcaNn"))
+            fh.write(f">{seq_id}\n")
+            for i in range(0, len(rc), 80):
+                fh.write(rc[i:i + 80] + "\n")
+
+    outfile_51, outfile_75 = run_einverted_dual(fasta_path, out_dir, cpus=cpus)
+    rc_51, rc_75 = run_einverted_dual(rc_fasta, rc_dir, cpus=cpus)
+
+    merged = merge_einverted_results(outfile_51, outfile_75)
+    n_fwd = len(merged)
+    for ir in merge_einverted_results(rc_51, rc_75):
+        seq = sequences.get(ir[0])
+        if seq is None:
+            continue
+        fwd = _to_forward_coords(ir, len(seq))
+        if not any(_is_coordinate_duplicate(fwd, existing) for existing in merged):
+            merged.append(fwd)
+
+    logger.debug(
+        "einverted: %d IRs on the input orientation, %d additional on the "
+        "reverse complement", n_fwd, len(merged) - n_fwd,
+    )
+    return sorted(merged)
+
+
 # ---------------------------------------------------------------------------
 # Sequence extraction and identity computation
 # ---------------------------------------------------------------------------
@@ -344,9 +401,9 @@ def detect_inverted_repeats(
 ) -> str:
     """Detect inverted repeats in flanking DNA via einverted.
 
-    Runs einverted at two thresholds, merges with coordinate-based
-    deduplication, extracts sequences, computes percent identity, and
-    writes IRs.tsv.
+    Runs einverted at two thresholds on both orientations of the
+    flanking sequences, merges with coordinate-based deduplication,
+    extracts sequences, computes percent identity, and writes IRs.tsv.
 
     Args:
         sample: The Sample being processed.
@@ -368,9 +425,7 @@ def detect_inverted_repeats(
 
     ensure_dir(outdir)
 
-    outfile_51, outfile_75 = run_einverted_dual(flanking_fasta, outdir, cpus=cpus)
-
-    raw_irs = merge_einverted_results(outfile_51, outfile_75)
+    raw_irs = einverted_both_orientations(flanking_fasta, outdir, cpus=cpus)
     logger.info(
         "einverted found %d IRs for %s (after coordinate dedup)",
         len(raw_irs), sample.sample_id,
@@ -784,12 +839,20 @@ def _remove_nested_pairs(
     if len(cluster_idx) <= 1:
         return cluster_idx
 
-    spans = {idx: _ir_span(ir_df.loc[idx]) for idx in cluster_idx}
+    # Seed-only pairs (arms longer than the reporting limit) take no part
+    # in the nesting test: they are never reported, so they must neither
+    # be removed here nor cause a reportable pair to be removed.
+    seed_only = set()
+    if "seed_only" in ir_df.columns:
+        seed_only = {idx for idx in cluster_idx if bool(ir_df.loc[idx, "seed_only"])}
+    regular = [idx for idx in cluster_idx if idx not in seed_only]
+
+    spans = {idx: _ir_span(ir_df.loc[idx]) for idx in regular}
     nested = set()
 
-    for idx_b in cluster_idx:
+    for idx_b in regular:
         b_min, b_max = spans[idx_b]
-        for idx_a in cluster_idx:
+        for idx_a in regular:
             if idx_a == idx_b:
                 continue
             a_min, a_max = spans[idx_a]
@@ -1052,6 +1115,39 @@ def _find_core_occurrences(
     return sorted(hits)
 
 
+def _maximise_site_count(
+    seq: str,
+    core: str,
+    region_start: int,
+    region_end: int,
+    min_core: int,
+) -> str:
+    """Trim the core to the longest sub-motif shared by the most sites.
+
+    The core derived from the IR pairs can be longer than the motif that
+    is truly common to all sites: if the few pairs einverted happened to
+    report share extra bases, sites that differ there would be missed
+    (in R621a the three reported pairs share 15 bp, but only 13 bp are
+    common to all seven sites).  Every substring of the core of at
+    least ``min_core`` bp is therefore tested, and the one with the
+    most occurrences in the region is kept; ties go to the longest,
+    then the leftmost.  An exact match of >= 10 bp is not expected by
+    chance within a few kb, so additional occurrences of a shorter
+    sub-motif are additional sites.
+    """
+    best = (len(_find_core_occurrences(seq, core, region_start, region_end)), len(core), 0, core)
+    for length in range(len(core) - 1, min_core - 1, -1):
+        for offset in range(len(core) - length + 1):
+            sub = core[offset:offset + length]
+            if len(set(sub)) < 3:
+                continue
+            n = len(_find_core_occurrences(seq, sub, region_start, region_end))
+            cand = (n, length, -offset, sub)
+            if cand[:3] > best[:3]:
+                best = cand
+    return best[3]
+
+
 def _extended_pair_indices(cluster: pd.DataFrame, ratio: float = 1.4) -> set:
     """Identify IR pairs whose arms bridge two adjacent recognition sites.
 
@@ -1103,8 +1199,12 @@ def refine_sfx_sites(
        strand at the leftmost site, i.e. the outermost site points into
        the invertible region (the orientation of the 19-bp repeats in
        the R64 and TP114 annotations).
-    3. Removes "extended" IR pairs (einverted artefacts whose arms
-       bridge two neighbouring sites) from the IR table.
+    3. Trims the core to the longest sub-motif shared by the largest
+       number of sites (see ``_maximise_site_count``).
+    4. Removes "extended" IR pairs (einverted artefacts whose arms
+       bridge two neighbouring sites) and seed-only pairs (column
+       ``seed_only``: arms longer than the reporting limit, kept only
+       to seed clustering and core derivation) from the IR table.
 
     The reported site interval is the conserved core itself.  The full
     functional site is longer (the R64 sfx site is 31 bp: a 7-bp spacer
@@ -1161,7 +1261,12 @@ def refine_sfx_sites(
                 f"{int(first['LeftIRStop'])}. Coordinates and sequence are out of sync."
             )
 
-        extended = _extended_pair_indices(cluster)
+        if "seed_only" in cluster.columns:
+            reported = cluster[~cluster["seed_only"].astype(bool)]
+        else:
+            reported = cluster
+
+        extended = _extended_pair_indices(reported)
         if extended:
             logger.info(
                 "Cluster %s: %d extended IR pair(s) bridging adjacent sites "
@@ -1169,6 +1274,8 @@ def refine_sfx_sites(
             )
             all_extended |= extended
 
+        # The core is derived from every pair in the cluster, including
+        # seed-only and extended pairs: their arms still contain it.
         arm_pairs = [
             (str(row["LeftIRSequence"]), str(row["RightIRSequence"]))
             for _, row in cluster.iterrows()
@@ -1181,15 +1288,21 @@ def refine_sfx_sites(
             continue
 
         coords = []
-        arm_spans = []
         for _, row in cluster.iterrows():
-            ls, le = int(row["LeftIRStart"]), int(row["LeftIRStop"])
-            rs, re_ = int(row["RightIRStart"]), int(row["RightIRStop"])
-            coords.extend([ls, le, rs, re_])
-            arm_spans.extend([(ls, le), (rs, re_)])
+            coords.extend([
+                int(row["LeftIRStart"]), int(row["LeftIRStop"]),
+                int(row["RightIRStart"]), int(row["RightIRStop"]),
+            ])
+        arm_spans = []
+        for idx, row in reported.iterrows():
+            if idx in extended:
+                continue
+            arm_spans.append((int(row["LeftIRStart"]), int(row["LeftIRStop"])))
+            arm_spans.append((int(row["RightIRStart"]), int(row["RightIRStop"])))
         region_start = max(0, min(coords) - search_margin)
         region_end = min(len(seq), max(coords) + search_margin)
 
+        core = _maximise_site_count(seq, core, region_start, region_end, min_core)
         hits = _find_core_occurrences(seq, core, region_start, region_end)
         if not hits:
             continue
@@ -1220,13 +1333,27 @@ def refine_sfx_sites(
         )
         logger.info(
             "Cluster %s: core %s (%d bp, supported by %d of %d IR pairs); "
-            "%d recognition site(s), %d of them outside any einverted arm",
+            "%d recognition site(s), %d of them outside any reported einverted arm",
             cluster_id, core, len(core), support, len(cluster), len(hits), n_new,
         )
 
+    # Seed-only pairs have served their purpose (clustering and core
+    # derivation) and are not reported.
+    if "seed_only" in ir_df.columns:
+        seed_idx = set(ir_df.index[ir_df["seed_only"].astype(bool)])
+        if seed_idx:
+            logger.info(
+                "Motif refinement: %d long-arm seed pair(s) used for core "
+                "derivation only", len(seed_idx),
+            )
+        all_extended |= seed_idx
+        ir_df = ir_df.drop(columns=["seed_only"])
+
     if all_extended:
         ir_df = ir_df.drop(index=list(all_extended)).reset_index(drop=True)
-        logger.info("Motif refinement: removed %d extended IR pair(s)", len(all_extended))
+        logger.info(
+            "Motif refinement: removed %d extended / seed-only IR pair(s)", len(all_extended),
+        )
 
     sites_df = pd.DataFrame(site_rows, columns=SITE_COLUMNS) if site_rows else empty_sites
     logger.info(

@@ -174,8 +174,21 @@ def test_core_is_strand_independent_and_tolerates_outliers():
         ("TTTTCCGTTTACGCTG", "CAGCGTTAAAGGAAAA"),
     ]
     core, support = step_phava._derive_core_motif(pairs)
-    assert step_phava._canonical(core) == step_phava._canonical(CORE)
+    # These three pairs happen to share 15 bp (core + "AC"); trimming to the
+    # motif common to ALL sites is done later by _maximise_site_count.
+    assert CORE in core or CORE in step_phava._reverse_complement(core)
     assert support == 3
+
+
+def test_core_is_trimmed_to_motif_shared_by_most_sites():
+    seq, sites = synthetic_shufflon()
+    start, end = sites[0][0] - 100, sites[-1][1] + 100
+    # a 15-bp core shared by only some sites must shrink to the 13-bp core
+    trimmed = step_phava._maximise_site_count(seq, "GTGCCAATCCGGTAC", start, end, min_core=10)
+    assert trimmed == CORE
+    assert len(step_phava._find_core_occurrences(seq, trimmed, start, end)) == 7
+    # a core that already matches every site is left alone
+    assert step_phava._maximise_site_count(seq, CORE, start, end, min_core=10) == CORE
 
 
 def test_no_core_for_unrelated_pairs():
@@ -215,6 +228,21 @@ def test_core_orientation_follows_leftmost_site():
     sites_df = sites_df.sort_values("SiteStart")
     assert list(sites_df["Strand"]) == [st for _, _, st in sites]
     assert set(sites_df["core_motif"]) == {CORE}
+
+
+def test_seed_only_pairs_seed_the_core_but_are_not_reported():
+    seq, sites = synthetic_shufflon()
+    # one ordinary pair (sites 6,7) plus one long pair bridging sites 2-3 / 4-5,
+    # as einverted reports for the reverse complement of R64
+    rows = [pair_row(seq, sites[5][:2], sites[6][:2])]
+    bridge = pair_row(seq, (sites[1][0], sites[2][1]), (sites[3][0], sites[4][1]))
+    rows.append(bridge)
+    df = pd.DataFrame(rows)
+    df["seed_only"] = [False, True]
+    ir_df, sites_df = step_phava.refine_sfx_sites(df, {"S": {"c1": seq}})
+    assert len(ir_df) == 1 and "seed_only" not in ir_df.columns
+    assert len(sites_df) == 7
+    assert list(sites_df.sort_values("SiteStart")["Strand"]) == [st for _, _, st in sites]
 
 
 def test_sequences_are_looked_up_per_sample():
@@ -270,8 +298,41 @@ def test_segments_match_r64_annotation():
     ([(0, 13, "+"), (560, 573, "-")], ""),
     # three sites but no junction (e.g. terminal repeats of neighbouring elements)
     ([(0, 13, "+"), (560, 573, "-"), (900, 913, "+")], ""),
+    # a junction, but other sites 30-90 bp apart: an array of short
+    # interspersed repeats (Neisseria dRS3-type), not contiguous segments
+    ([(0, 13, "+"), (60, 73, "-"), (81, 94, "+"), (140, 153, "-"), (237, 250, "+")], ""),
     # all sites in the same orientation (direct repeats)
     ([(0, 13, "+"), (560, 573, "+"), (581, 594, "+")], ""),
 ])
 def test_site_based_classification(layout, expected):
     assert step_gff._shufflon_evidence([], site_features(layout)) == expected
+
+
+# --------------------------------------------------------------------------
+# einverted-dependent test (skipped when EMBOSS is not installed)
+# --------------------------------------------------------------------------
+
+@pytest.mark.skipif(__import__("shutil").which("einverted") is None, reason="einverted not installed")
+def test_detection_is_identical_on_both_strands(tmp_path):
+    """The same sites must be found on a sequence and on its reverse complement."""
+    seq, sites = synthetic_shufflon(seed=7)
+    results = {}
+    for name, s in (("fwd", seq), ("rev", rc(seq))):
+        fa = tmp_path / f"{name}.fa"
+        fa.write_text(f">S__x\n{s}\n")
+        raw = step_phava.einverted_both_orientations(str(fa), str(tmp_path / name), cpus=2)
+        irs = step_phava.annotate_ir_sequences(raw, {"S__x": s})
+        df = step_phava.irs_to_dataframe(irs)
+        df = step_phava.filter_ir_table(df, min_arm_length=13, min_identity=85.0)
+        df["IR_Chr"] = "c1"
+        df["sample_id"] = "S"
+        df["cluster_id"] = "S_cluster_1"
+        _, sites_df = step_phava.refine_sfx_sites(df, {"S": {"c1": s}})
+        results[name] = sorted((r.SiteStart, r.SiteStop, r.Strand) for r in sites_df.itertuples())
+    expected_fwd = sorted(
+        (s_, s_ + len(CORE), st) if st == "+" else (e_ - len(CORE), e_, st) for s_, e_, st in sites
+    )
+    L = len(seq)
+    expected_rev = sorted((L - e_, L - s_, "+" if st == "-" else "-") for s_, e_, st in expected_fwd)
+    assert results["fwd"] == expected_fwd
+    assert results["rev"] == expected_rev

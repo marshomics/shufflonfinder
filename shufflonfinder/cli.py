@@ -433,19 +433,41 @@ def main(argv=None):
         ir_dfs.append(df)
     ir_df = pd.concat(ir_dfs, ignore_index=True) if ir_dfs else pd.DataFrame()
 
-    # Apply IR quality filters (arm length / identity)
-    if not ir_df.empty and (args.min_ir_arm_length > 0 or args.max_ir_arm_length > 0 or args.min_ir_identity > 0):
+    # Apply IR quality filters (arm length / identity).
+    # Pairs whose arms exceed --max-ir-arm-length are not reported, but
+    # pairs up to three times that length are kept as "seed-only": an
+    # arm spanning two abutting recognition sites (2 x site + junction)
+    # still carries the core motif and can seed a candidate cluster.
+    if not ir_df.empty:
         ir_df = filter_ir_table(
             ir_df,
             min_arm_length=args.min_ir_arm_length,
-            max_arm_length=args.max_ir_arm_length,
+            max_arm_length=0,
             min_identity=args.min_ir_identity,
         )
-        # Write filtered table per sample
-        for sample_id, group in ir_df.groupby("sample_id"):
+    if not ir_df.empty:
+        longest_arm = pd.concat(
+            [ir_df["LeftIRStop"] - ir_df["LeftIRStart"],
+             ir_df["RightIRStop"] - ir_df["RightIRStart"]], axis=1,
+        ).max(axis=1)
+        if args.max_ir_arm_length > 0:
+            ir_df = ir_df.loc[longest_arm <= 3 * args.max_ir_arm_length].copy()
+            ir_df["seed_only"] = (longest_arm > args.max_ir_arm_length).loc[ir_df.index]
+        else:
+            ir_df = ir_df.copy()
+            ir_df["seed_only"] = False
+        n_seed = int(ir_df["seed_only"].sum())
+        logger.info(
+            "Arm-length filter (<= %d bp): %d IRs reportable, %d long-arm IRs "
+            "kept as cluster seeds only",
+            args.max_ir_arm_length, len(ir_df) - n_seed, n_seed,
+        )
+        # Write filtered (reportable) table per sample
+        reportable = ir_df.loc[~ir_df["seed_only"]].drop(columns=["seed_only"])
+        for sample_id, group in reportable.groupby("sample_id"):
             filtered_path = os.path.join(sdirs[sample_id]["ir"], "IRs_filtered.tsv")
             group.to_csv(filtered_path, sep="\t", index=False)
-        logger.info("Filtered IR table: %d records", len(ir_df))
+        logger.info("Filtered IR table: %d records", len(reportable))
 
     # Remove IRs whose arms fall inside a recombinase CDS
     if not ir_df.empty:
@@ -461,7 +483,10 @@ def main(argv=None):
     # Keep a copy of all quality-filtered IRs before the shufflon
     # candidate filter.  IRs that don't pass are still candidates for
     # inverton-like classification in step 7.
-    quality_ir_df = ir_df.copy() if not ir_df.empty else ir_df
+    if not ir_df.empty and "seed_only" in ir_df.columns:
+        quality_ir_df = ir_df.loc[~ir_df["seed_only"]].drop(columns=["seed_only"]).copy()
+    else:
+        quality_ir_df = ir_df.copy() if not ir_df.empty else ir_df
 
     ir_df = filter_shufflon_candidates(
         ir_df,
