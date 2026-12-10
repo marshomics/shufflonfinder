@@ -1177,7 +1177,7 @@ def _extended_pair_indices(cluster: pd.DataFrame, ratio: float = 1.4) -> set:
 def refine_sfx_sites(
     ir_df: pd.DataFrame,
     sequences: dict[str, dict[str, str]],
-    search_margin: int = 500,
+    search_margin: int = 1000,
     min_core: int = 10,
     min_support: int = 2,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -1194,7 +1194,9 @@ def refine_sfx_sites(
     1. Derives the conserved core from the arms of the IR pairs in each
        cluster (see ``_derive_core_motif``).
     2. Reports every exact occurrence of the core within the cluster
-       span +/- ``search_margin`` as one recognition site with a strand.
+       span +/- ``search_margin`` as one recognition site with a strand
+       (the span is extended to each newly found site and searched
+       again until no further site is found).
        The core is oriented so that it reads 5'->3' on the forward
        strand at the leftmost site, i.e. the outermost site points into
        the invertible region (the orientation of the 19-bp repeats in
@@ -1217,8 +1219,9 @@ def refine_sfx_sites(
         sequences: ``{sample_id: {contig_id: sequence}}``.  Keyed by
             sample first because contig names are not unique across
             samples.
-        search_margin: Extra bp searched beyond the cluster span on
-            each side.
+        search_margin: Extra bp searched beyond the outermost IR arm or
+            site on each side.  Must exceed the longest segment
+            (segments of the shufflons examined are 314-721 bp).
         min_core: Minimum core length (bp).  An exact 10-mer is
             expected by chance about once per 500 kb per strand.
         min_support: Minimum number of IR pairs that must contain the
@@ -1299,11 +1302,25 @@ def refine_sfx_sites(
                 continue
             arm_spans.append((int(row["LeftIRStart"]), int(row["LeftIRStop"])))
             arm_spans.append((int(row["RightIRStart"]), int(row["RightIRStop"])))
-        region_start = max(0, min(coords) - search_margin)
-        region_end = min(len(seq), max(coords) + search_margin)
-
-        core = _maximise_site_count(seq, core, region_start, region_end, min_core)
-        hits = _find_core_occurrences(seq, core, region_start, region_end)
+        # Search the cluster span +/- search_margin; whenever a site is
+        # found beyond the current span, extend the span to it and search
+        # again, so that a shufflon is followed outward from wherever the
+        # seed pairs happen to lie.
+        pair_core = core
+        span_lo, span_hi = min(coords), max(coords)
+        hits = []
+        for _ in range(50):
+            region_start = max(0, span_lo - search_margin)
+            region_end = min(len(seq), span_hi + search_margin)
+            core = _maximise_site_count(seq, pair_core, region_start, region_end, min_core)
+            hits = _find_core_occurrences(seq, core, region_start, region_end)
+            if not hits:
+                break
+            new_lo = min(span_lo, hits[0][0])
+            new_hi = max(span_hi, max(h[1] for h in hits))
+            if (new_lo, new_hi) == (span_lo, span_hi):
+                break
+            span_lo, span_hi = new_lo, new_hi
         if not hits:
             continue
 

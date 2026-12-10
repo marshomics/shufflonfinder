@@ -311,24 +311,65 @@ def test_segments_match_r64_annotation():
     ]
 
 
-@pytest.mark.parametrize("layout,expected", [
-    # TP114-like: 8 sites, + - + - + - + -
-    ([(0, 13, "+"), (560, 573, "-"), (581, 594, "+"), (1130, 1143, "-"),
-      (1151, 1164, "+"), (1630, 1643, "-"), (1651, 1664, "+"), (2180, 2193, "-")], "sites"),
-    # pHNSHP45-like: 4 sites, one junction
-    ([(0, 13, "+"), (560, 573, "-"), (581, 594, "+"), (1130, 1143, "-")], "sites"),
-    # a single inverton: two sites
-    ([(0, 13, "+"), (560, 573, "-")], ""),
-    # three sites but no junction (e.g. terminal repeats of neighbouring elements)
-    ([(0, 13, "+"), (560, 573, "-"), (900, 913, "+")], ""),
-    # a junction, but other sites 30-90 bp apart: an array of short
-    # interspersed repeats (Neisseria dRS3-type), not contiguous segments
-    ([(0, 13, "+"), (60, 73, "-"), (81, 94, "+"), (140, 153, "-"), (237, 250, "+")], ""),
-    # all sites in the same orientation (direct repeats)
-    ([(0, 13, "+"), (560, 573, "+"), (581, 594, "+")], ""),
+def layout_from(pattern):
+    """Build site coordinates from a pattern such as '+ 500 - 8 + 500 -'."""
+    tokens = pattern.split()
+    pos, out = 0, []
+    for i in range(0, len(tokens), 2):
+        out.append((pos, pos + 13, tokens[i]))
+        pos += 13 + (int(tokens[i + 1]) if i + 1 < len(tokens) else 0)
+    return out
+
+
+@pytest.mark.parametrize("pattern,expected", [
+    ("+ 548 - 8 + 543 - 8 + 467 - 8 + 516 -", "sites"),   # TP114
+    ("+ 499 - 8 + 467 - 8 + 316 + 548 -", "sites"),       # R64
+    ("+ 495 - 314 - 8 + 467 - 8 + 548 -", "sites"),       # R621a
+    ("+ 548 - 8 + 543 -", "sites"),                       # pHNSHP45 (two segments)
+    ("+ 8 - 467 + 8 - 516 +", "sites"),                   # shufflon cut at a contig end
+    ("+ 560 -", ""),                                      # a single inverton
+    ("+ 560 - 300 +", ""),                                # no junction
+    ("+ 560 + 8 + 560 +", ""),                            # direct repeats
+    ("+ 500 - 8 + 500 +", ""),                            # right end points outward
+    ("+ 4 - 454 + 524 -", ""),                            # hairpin pair + 2 copies (Neisseria DUS)
+    ("+ 47 - 8 + 46 - 84 +", ""),                         # short interspersed repeats
+    ("+ 500 - 8 + 500 - 8 - 500 -", ""),                  # junction of two same-strand sites
+    ("+ 500 - 8 +", ""),                                  # one segment only
 ])
-def test_site_based_classification(layout, expected):
-    assert step_gff._shufflon_evidence([], site_features(layout)) == expected
+def test_site_based_classification(pattern, expected):
+    assert step_gff._shufflon_evidence([], site_features(layout_from(pattern))) == expected
+
+
+def test_classification_is_strand_invariant():
+    for pattern in ("+ 548 - 8 + 543 - 8 + 467 - 8 + 516 -", "+ 499 - 8 + 467 - 8 + 316 + 548 -",
+                    "+ 8 - 467 + 8 - 516 +", "+ 4 - 454 + 524 -", "+ 500 - 8 + 500 +"):
+        layout = layout_from(pattern)
+        total = layout[-1][1]
+        flipped = sorted((total - e, total - s, "+" if st == "-" else "-") for s, e, st in layout)
+        # also under a global relabelling of the core orientation
+        relabelled = [(s, e, "+" if st == "-" else "-") for s, e, st in layout]
+        ref = step_gff._shufflon_evidence([], site_features(layout))
+        assert step_gff._shufflon_evidence([], site_features(flipped)) == ref
+        assert step_gff._shufflon_evidence([], site_features(relabelled)) == ref
+
+
+def test_no_shared_core_is_never_shufflon_like():
+    arms = [Feature("c1", "einverted", "inverted_repeat", p, p + 15, "+" if i % 2 == 0 else "-",
+                    f"ID=inverted_repeat_{i // 2 + 1:02d}_{'FOR' if i % 2 == 0 else 'REV'};"
+                    f"Name=inverted_repeat_{i // 2 + 1:02d}_{'FOR' if i % 2 == 0 else 'REV'}")
+            for i, p in enumerate((0, 500, 520, 1000, 1020, 1500, 1520, 2000))]
+    assert step_gff._shufflon_evidence(arms, []) == ""
+
+
+def test_sites_are_followed_beyond_the_seed_pairs():
+    # segments longer than 500 bp; both seed pairs lie on sites 3 and 4 only
+    seq, sites = synthetic_shufflon(spacers=(720, 8, 700, 8, 650, 720))
+    rows = [
+        pair_row(seq, sites[2][:2], sites[3][:2]),
+        pair_row(seq, (sites[2][0], sites[2][0] + 13), (sites[3][1] - 13, sites[3][1])),
+    ]
+    _, sites_df = step_phava.refine_sfx_sites(pd.DataFrame(rows), {"S": {"c1": seq}})
+    assert len(sites_df) == 7
 
 
 # --------------------------------------------------------------------------

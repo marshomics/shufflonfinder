@@ -374,6 +374,7 @@ class ShufflonWindow:
     segments: list[tuple[int, int]] = field(default_factory=list)  # 0-based half-open
     category: str = ""
     core_motif: str = ""
+    site_architecture: str = ""
 
 
 def parse_gff_with_fasta(gff_path: str):
@@ -635,110 +636,115 @@ def _ir_pairs_from_features(ir_features: list[Feature]) -> dict[int, dict]:
     return {k: v for k, v in pairs.items() if "for" in v and "rev" in v}
 
 
-def _site_junctions(site_features: list[Feature], max_gap: int = 20) -> int:
-    """Count junctions: adjacent recognition sites in opposite orientation
-    that lie within ``max_gap`` bp of each other."""
-    sites = sorted(site_features, key=lambda f: f.start)
-    n = 0
-    for left, right in zip(sites, sites[1:]):
-        gap = right.start - left.end
-        opposite = left.strand != right.strand or left.strand == "."
-        if 0 <= gap <= max_gap and opposite:
-            n += 1
-    return n
-
-
-def _sites_form_segments(
+def _site_architecture(
     site_features: list[Feature],
     junction_gap: int = 20,
     min_segment_bp: int = 100,
-) -> bool:
-    """True when every gap between consecutive recognition sites is either
-    a junction (<= ``junction_gap`` bp) or a segment (>= ``min_segment_bp``).
+) -> str:
+    """Compact description of the site layout, e.g. ``+ S - J + S -``.
 
-    In the seven IncI1/IncI2/IncK shufflons examined (R64, TP114, R721,
-    ColIb-P9, R621a, pCT, pHNSHP45) every gap is 8 bp or >= 314 bp.
-    Arrays of short interspersed repeats (e.g. the dRS3/Correia-type
-    repeats of Neisseria) share a core and occur in both orientations
-    too, but their copies are 9-140 bp apart.
+    Sites are listed left to right by strand; the gap between two
+    consecutive sites is ``J`` (junction, <= ``junction_gap`` bp),
+    ``S`` (segment, >= ``min_segment_bp``) or ``x`` (neither).
     """
     sites = sorted(site_features, key=lambda f: f.start)
+    if not sites:
+        return ""
+    parts = [sites[0].strand]
     for left, right in zip(sites, sites[1:]):
         gap = right.start - left.end
-        if junction_gap < gap < min_segment_bp:
-            return False
-    return True
+        if 0 <= gap <= junction_gap:
+            parts.append("J")
+        elif gap >= min_segment_bp:
+            parts.append("S")
+        else:
+            parts.append("x")
+        parts.append(right.strand)
+    return " ".join(parts)
 
 
 def _shufflon_evidence(
     ir_features: list[Feature],
     site_features: list[Feature] | None = None,
-    max_gap: int = 10,
     min_sites: int = 3,
     site_junction_gap: int = 20,
-    legacy_min_pairs: int = 3,
     min_segment_bp: int = 100,
+    min_segments: int = 2,
 ) -> str:
     """Decide whether a cluster has shufflon-like organisation.
 
-    Returns ``"sites"`` (site-based rule satisfied), ``"arms"``
-    (arm-based fallback satisfied) or ``""`` (not shufflon-like).
+    A shufflon is a set of contiguous invertible segments.  Each
+    segment is delimited by recognition sites, and neighbouring segments
+    are separated only by a junction: two sites lying back to back.  The
+    call is made from the recognition sites (occurrences of the
+    conserved core) alone:
 
-    Site-based rule (used when recognition sites were called from a
-    conserved core):
+      1. at least ``min_sites`` sites share the core;
+      2. every gap between consecutive sites is either a junction
+         (<= ``site_junction_gap`` bp) or a segment
+         (>= ``min_segment_bp``);
+      3. there is at least one junction, the two sites of every
+         junction are in opposite orientation, and all junctions have
+         the same orientation pattern;
+      4. there are at least ``min_segments`` segments;
+      5. an outermost site that borders a segment points the same way
+         as the junction site on the far side of a junction would,
+         i.e. into the shufflon (if junctions read ``- J +``, the
+         leftmost site is ``+`` and the rightmost ``-``).
 
-      * at least ``min_sites`` recognition sites sharing the core,
-      * sites present in both orientations (so that more than one
-        inversion is possible),
-      * at least one junction, i.e. two adjacent sites in opposite
-        orientation within ``site_junction_gap`` bp.  Contiguous
-        invertible segments separated only by a pair of back-to-back
-        sites are the defining architecture of R64-type shufflons, and
-        this requirement separates them from unrelated repeats that
-        merely share a sequence (e.g. terminal inverted repeats of
-        neighbouring insertion elements), and
-      * every gap between consecutive sites is either such a junction
-        or a segment of at least ``min_segment_bp`` (see
-        :func:`_sites_form_segments`).
+    These conditions are preserved by every inversion between two
+    sites, are independent of which strand is given, and tolerate a
+    shufflon truncated at a contig end.  In the seven IncI1 / IncI2 /
+    IncK shufflons examined (R64, TP114, R721, ColIb-P9, R621a, pCT,
+    pHNSHP45) every junction gap is 8 bp and every segment gap is
+    >= 314 bp.  Arrays of short interspersed repeats (e.g. Neisseria
+    dRS3 or DNA-uptake sequences) also share a core in both
+    orientations but fail conditions 2, 3 or 5.
 
-    Arm-based fallback (no shared core found): at least
-    ``legacy_min_pairs`` complete IR pairs and at least two positions
-    where the end of one arm and the start of the next lie within
-    ``max_gap`` bp.
+    A cluster without a shared core is never shufflon-like: sites
+    recognised by one recombinase necessarily share sequence.
+
+    Returns ``"sites"`` when the conditions hold, otherwise ``""``.
+    ``ir_features`` is accepted for interface stability and not used.
     """
-    site_features = site_features or []
-
-    if site_features:
-        strands = {s.strand for s in site_features}
-        mixed = ("+" in strands and "-" in strands) or strands == {"."}
-        if (
-            len(site_features) >= min_sites
-            and mixed
-            and _site_junctions(site_features, site_junction_gap) >= 1
-            and _sites_form_segments(site_features, site_junction_gap, min_segment_bp)
-        ):
-            return "sites"
-
-    pairs = _ir_pairs_from_features(ir_features)
-    if len(pairs) < legacy_min_pairs:
+    sites = sorted(site_features or [], key=lambda f: f.start)
+    if len(sites) < min_sites:
         return ""
 
-    arms = sorted(list(ir_features) + list(site_features), key=lambda f: f.start)
-    boundaries = 0
-    i = 0
-    while i < len(arms) - 1:
-        gap = arms[i + 1].start - arms[i].end
-        if abs(gap) <= max_gap:
-            boundaries += 1
-            # Skip past all arms belonging to this boundary cluster
-            while (
-                i < len(arms) - 1
-                and abs(arms[i + 1].start - arms[i].end) <= max_gap
-            ):
-                i += 1
-        i += 1
+    gaps = [right.start - left.end for left, right in zip(sites, sites[1:])]
+    kinds = []
+    for gap in gaps:
+        if 0 <= gap <= site_junction_gap:
+            kinds.append("J")
+        elif gap >= min_segment_bp:
+            kinds.append("S")
+        else:
+            return ""                      # condition 2
 
-    return "arms" if boundaries >= 2 else ""
+    if kinds.count("J") < 1 or kinds.count("S") < min_segments:
+        return ""                          # conditions 3 (existence) and 4
+
+    palindromic = all(s.strand == "." for s in sites)
+    if palindromic:
+        return "sites"
+
+    patterns = {
+        (sites[i].strand, sites[i + 1].strand)
+        for i, kind in enumerate(kinds) if kind == "J"
+    }
+    if len(patterns) != 1:
+        return ""                          # condition 3 (consistency)
+    left_strand, right_strand = next(iter(patterns))
+    if left_strand == right_strand or "." in (left_strand, right_strand):
+        return ""                          # condition 3 (opposite orientation)
+
+    # condition 5
+    if kinds[0] == "S" and sites[0].strand != right_strand:
+        return ""
+    if kinds[-1] == "S" and sites[-1].strand != left_strand:
+        return ""
+
+    return "sites"
 
 
 def _is_shufflon_like(ir_features, site_features=None, **kwargs) -> bool:
@@ -773,26 +779,21 @@ def extract_shufflon_windows(
     inverton_output_dir: str,
     sample_id: str = "",
     window_size: int = 3000,
-    min_ir_pairs: int = 3,
-    shufflon_max_gap: int = 10,
     inverton_hmm_distance: int = 2000,
     min_sites: int = 3,
     site_junction_gap: int = 20,
+    min_segment_bp: int = 100,
 ) -> tuple[list[ShufflonWindow], list[ShufflonWindow]]:
     """Extract and classify GFF+FASTA windows from merged annotations.
 
     Each cluster of nearby IRs is classified as shufflon-like or
     inverton-like:
 
-      * Shufflon-like -- at least *min_sites* recognition sites sharing a
-        conserved core, in both orientations, with at least one junction
-        of two adjacent opposite-orientation sites within
-        *site_junction_gap* bp, and every other gap between consecutive
-        sites at least 100 bp (the R64 / TP114 organisation).  When no
-        shared core was found, the arm-based fallback applies: at least
-        ``max(3, min_ir_pairs)`` complete IR pairs and two or more
-        positions where consecutive arms lie within *shufflon_max_gap*
-        bp.  See :func:`_shufflon_evidence`.
+      * Shufflon-like -- the recognition sites of the cluster (at least
+        *min_sites* occurrences of a conserved core) are laid out as
+        contiguous invertible segments separated by back-to-back site
+        pairs, the R64 / TP114 organisation.  The exact conditions are
+        listed in :func:`_shufflon_evidence`.
 
       * Inverton-like -- at least one complete IR pair within
         *inverton_hmm_distance* bp of an HMM-hit CDS.  This category is
@@ -862,10 +863,12 @@ def extract_shufflon_windows(
             evidence = _shufflon_evidence(
                 ir_group,
                 group_sites,
-                max_gap=shufflon_max_gap,
                 min_sites=min_sites,
                 site_junction_gap=site_junction_gap,
-                legacy_min_pairs=max(3, min_ir_pairs),
+                min_segment_bp=min_segment_bp,
+            )
+            architecture = _site_architecture(
+                group_sites, site_junction_gap, min_segment_bp,
             )
 
             if evidence:
@@ -921,7 +924,9 @@ def extract_shufflon_windows(
             # Segments: delimited by recognition sites when the site-based
             # rule made the call, otherwise by the IR pairs.
             if evidence == "sites":
-                segments = _segments_from_sites(group_sites)
+                segments = _segments_from_sites(
+                    group_sites, min_segment_bp=site_junction_gap + 1,
+                )
             else:
                 segments = _find_invertible_cassettes(ir_group)
 
@@ -997,6 +1002,7 @@ def extract_shufflon_windows(
                 segments=list(segments),
                 category=category,
                 core_motif=core_motif,
+                site_architecture=architecture,
             )
 
             if category == "shufflon_like":
@@ -1091,6 +1097,7 @@ def shufflon_windows_to_tsv(
             "n_recognition_sites": len(sites_sorted),
             "recognition_site_coords": site_coords_str,
             "core_motif": win.core_motif,
+            "site_architecture": win.site_architecture,
             "n_invertible_segments": len(win.segments),
             "invertible_segment_coords": segment_coords_str,
         }

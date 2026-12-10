@@ -632,7 +632,6 @@ def main(argv=None):
             sd["inverton_gffs"],
             sample_id=sample.sample_id,
             window_size=args.window_size,
-            min_ir_pairs=args.min_ir_pairs,
             min_sites=args.min_sites,
         )
         all_shufflon_windows.extend(shuf_wins)
