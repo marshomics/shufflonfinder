@@ -203,6 +203,10 @@ results/
 
 Summary files are written only when at least one window of that category exists.
 
+### Batches and failures
+
+All samples of one invocation go through each step together, and the window files are written at the end. If an external tool fails on a sample (for example Prokka on a FASTA with no contig of 200 bp or more), that sample is dropped, the others are completed, the failures are listed in `<outdir>/failed_samples.tsv`, and the exit status is 2. For large collections run batches of a few hundred samples per invocation (one output directory per batch, or one shared output directory: samples do not share files).
+
 ### Coordinates
 
 All `.tsv` tables in `04_inverted_repeats/` and `05_shufflon_filter/` use 0-based starts and exclusive ends (`sequence[start:stop]` is the feature). GFF files and the summary tables in `07_shufflon_windows/` use 1-based inclusive coordinates. Window GFFs are in window-local coordinates; the header line `#shufflonfinder ... window_start=` and the summary table give the contig position.

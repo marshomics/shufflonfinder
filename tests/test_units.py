@@ -267,6 +267,30 @@ def test_core_orientation_follows_leftmost_site():
     assert set(sites_df["core_motif"]) == {CORE}
 
 
+def test_palindromic_site_is_reported_once():
+    # the 14-bp palindrome TTTCGTATACGAAA contains TTTCGTATACGAA on both strands
+    filler = "GCGCGGCCAGTCAGTCCGGA"
+    seq = filler * 3 + "TTTCGTATACGAAA" + filler * 10 + "TTTCGTATACGAAA" + filler * 3
+    hits = step_phava._find_core_occurrences(seq, "TTTCGTATACGAA", 0, len(seq))
+    assert [(e - s, st) for s, e, st in hits] == [(14, "."), (14, ".")]
+    assert all(seq[s:e] == "TTTCGTATACGAAA" for s, e, _ in hits)
+
+
+def test_empty_ir_table_round_trips(tmp_path):
+    """A sample with a recombinase hit but no inverted repeat must not crash."""
+    df = step_phava.irs_to_dataframe([])
+    assert list(df.columns) == step_phava.IR_COLUMNS and df.empty
+    step_phava.export_irs_tsv(df, str(tmp_path))
+    assert step_phava.load_ir_table(str(tmp_path)).empty
+    # an entirely empty file, as written by earlier versions
+    (tmp_path / "data" / "IRs.tsv").write_text("\n")
+    assert step_phava.load_ir_table(str(tmp_path)).empty
+    out = tmp_path / "IRs_remapped.tsv"
+    combined = step_phava.combine_ir_tables([(str(tmp_path), "S", [])], str(out))
+    assert combined.empty and "sample_id" in combined.columns
+    assert pd.read_csv(out, sep="\t").empty
+
+
 def test_seed_only_pairs_seed_the_core_but_are_not_reported():
     seq, sites = synthetic_shufflon()
     # one ordinary pair (sites 6,7) plus one long pair bridging sites 2-3 / 4-5,

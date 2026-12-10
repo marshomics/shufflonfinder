@@ -324,6 +324,15 @@ def main(argv=None):
     # Build dirs for each sample up front
     sdirs = {s.sample_id: sample_dirs(s.sample_id) for s in samples}
 
+    # A failure of an external tool on one sample must not discard the
+    # other samples of a batch: the sample is recorded and dropped.
+    failed: dict[str, str] = {}
+
+    def mark_failed(sample_id: str, stage: str, exc) -> None:
+        reason = f"{stage}: {type(exc).__name__ if isinstance(exc, Exception) else 'error'}: {exc}"
+        failed[sample_id] = " ".join(reason.split())[:500]
+        logger.error("Sample %s failed and is skipped (%s)", sample_id, failed[sample_id])
+
     # ==================================================================
     # Step 1: Prokka (if needed)
     # ==================================================================
@@ -333,18 +342,23 @@ def main(argv=None):
         logger.info("STEP 1: Running Prokka on %d sample(s)", len(prokka_needed))
         logger.info("=" * 60)
         for sample in prokka_needed:
-            run_prokka(sample, sdirs[sample.sample_id]["prokka"], cpus=args.cpus)
+            try:
+                run_prokka(sample, sdirs[sample.sample_id]["prokka"], cpus=args.cpus)
+            except Exception as exc:  # noqa: BLE001 - keep the batch going
+                mark_failed(sample.sample_id, "prokka", exc)
+        samples = [s for s in samples if s.sample_id not in failed]
     else:
         logger.info("STEP 1: Prokka — skipped (all samples pre-annotated)")
 
     # Validate all samples have required paths
     for s in samples:
-        s.validate()
-        if not s.faa_path or not s.gff_path:
-            logger.error(
-                "Sample %s has no protein FASTA / GFF annotation", s.sample_id,
-            )
-            sys.exit(1)
+        try:
+            s.validate()
+            if not s.faa_path or not s.gff_path:
+                raise FileNotFoundError("no protein FASTA / GFF annotation")
+        except Exception as exc:  # noqa: BLE001
+            mark_failed(s.sample_id, "input", exc)
+    samples = [s for s in samples if s.sample_id not in failed]
 
     # Contig sequences per sample.  Keyed by sample first: contig names
     # are not unique across samples.  Falls back to the nucleotide FASTA
@@ -355,12 +369,14 @@ def main(argv=None):
         if not seqs and s.fna_path and os.path.isfile(s.fna_path):
             seqs = parse_fasta_file(s.fna_path)
         if not seqs:
-            logger.error(
-                "No contig sequences for sample %s: the GFF has no ##FASTA "
-                "section and no nucleotide FASTA is available", s.sample_id,
+            mark_failed(
+                s.sample_id, "input",
+                "no contig sequences: the GFF has no ##FASTA section and no "
+                "nucleotide FASTA is available",
             )
-            sys.exit(1)
+            continue
         sample_sequences[s.sample_id] = seqs
+    samples = [s for s in samples if s.sample_id not in failed]
 
     # ==================================================================
     # Step 2: Prepare HMM profiles + hmmsearch all profiles x all samples
@@ -378,11 +394,16 @@ def main(argv=None):
     all_tblout_files = []
     for sample in samples:
         sd = sdirs[sample.sample_id]
-        tblouts = run_hmmsearch_all_profiles(
-            sample, profiles, sd["hmm_results"], cpus=args.cpus
-        )
+        try:
+            tblouts = run_hmmsearch_all_profiles(
+                sample, profiles, sd["hmm_results"], cpus=args.cpus
+            )
+        except Exception as exc:  # noqa: BLE001
+            mark_failed(sample.sample_id, "hmmsearch", exc)
+            continue
         for t in tblouts:
             all_tblout_files.append((t, sample.sample_id))
+    samples = [s for s in samples if s.sample_id not in failed]
 
     # Per-sample combined hits
     hmm_hits_dfs = []
@@ -411,9 +432,13 @@ def main(argv=None):
     for sample in samples:
         sd = sdirs[sample.sample_id]
         sample_hits = hmm_hits_df[hmm_hits_df["genome"] == sample.sample_id] if not hmm_hits_df.empty else hmm_hits_df
-        fasta_path, regions = extract_flanking_regions(
-            sample, sample_hits, sd["flanking"], flank_bp=args.flank_bp
-        )
+        try:
+            fasta_path, regions = extract_flanking_regions(
+                sample, sample_hits, sd["flanking"], flank_bp=args.flank_bp
+            )
+        except Exception as exc:  # noqa: BLE001
+            mark_failed(sample.sample_id, "flanking", exc)
+            continue
         all_flanking_regions.append((sample, fasta_path, regions))
         all_flanking_flat.extend(regions)
         if regions:
@@ -427,22 +452,25 @@ def main(argv=None):
     logger.info("STEP 4: Inverted repeat detection (flanking regions)")
     logger.info("=" * 60)
 
-    ir_results = []  # (ir_dir, sample_id, flanking_regions)
+    ir_dfs = []
     for sample, fasta_path, regions in all_flanking_regions:
         if not regions:
             continue
         sd = sdirs[sample.sample_id]
-        ir_dir = detect_inverted_repeats(
-            sample, fasta_path, sd["ir"], cpus=args.cpus,
-        )
-        ir_results.append((ir_dir, sample.sample_id, regions))
-
-    # Combine IR tables per sample (remapped to genome coords)
-    ir_dfs = []
-    for ir_dir, sample_id, regions in ir_results:
-        combined_path = os.path.join(sdirs[sample_id]["ir"], "IRs_remapped.tsv")
-        df = combine_ir_tables([(ir_dir, sample_id, regions)], combined_path)
-        ir_dfs.append(df)
+        try:
+            ir_dir = detect_inverted_repeats(
+                sample, fasta_path, sd["ir"], cpus=args.cpus,
+            )
+            # Combine IR tables per sample (remapped to genome coords)
+            combined_path = os.path.join(sd["ir"], "IRs_remapped.tsv")
+            df = combine_ir_tables([(ir_dir, sample.sample_id, regions)], combined_path)
+        except Exception as exc:  # noqa: BLE001
+            mark_failed(sample.sample_id, "inverted_repeats", exc)
+            continue
+        if not df.empty:
+            ir_dfs.append(df)
+    samples = [s for s in samples if s.sample_id not in failed]
+    all_flanking_flat = [r for r in all_flanking_flat if r.sample_id not in failed]
     ir_df = pd.concat(ir_dfs, ignore_index=True) if ir_dfs else pd.DataFrame()
 
     # Apply IR quality filters (arm length / identity).
@@ -694,15 +722,18 @@ def main(argv=None):
                 logger.info("No windows for %s, skipping IR-CDS KOfamscan", sid)
                 continue
 
-            run_ir_cds_kofamscan(
-                sid,
-                sample.faa_path,
-                s_wins,
-                i_wins,
-                args.ko_profiles_dir,
-                sd["windows"],
-                cpus=args.cpus,
-            )
+            try:
+                run_ir_cds_kofamscan(
+                    sid,
+                    sample.faa_path,
+                    s_wins,
+                    i_wins,
+                    args.ko_profiles_dir,
+                    sd["windows"],
+                    cpus=args.cpus,
+                )
+            except Exception as exc:  # noqa: BLE001
+                mark_failed(sid, "kofamscan", exc)
     else:
         logger.info("STEP 9: KOfamscan — skipped (no --ko-profiles-dir)")
 
@@ -723,8 +754,22 @@ def main(argv=None):
     logger.info("Inverton-like windows: %d", len(all_inverton_windows))
     logger.info("Results in:            %s", outdir)
 
+    if failed:
+        failed_path = os.path.join(outdir, "failed_samples.tsv")
+        with open(failed_path, "w") as fh:
+            fh.write("sample_id\treason\n")
+            for sample_id, reason in failed.items():
+                fh.write(f"{sample_id}\t{reason}\n")
+        logger.error(
+            "%d sample(s) failed and were skipped; see %s",
+            len(failed), failed_path,
+        )
+
     # Clean up temporary HMM profile directory
     shutil.rmtree(_hmm_tmpdir, ignore_errors=True)
+
+    if failed:
+        sys.exit(2)
 
 
 if __name__ == "__main__":

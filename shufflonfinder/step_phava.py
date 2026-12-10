@@ -362,8 +362,18 @@ def annotate_ir_sequences(
     return results
 
 
+IR_COLUMNS = [
+    "IR_Chr", "LeftIRStart", "LeftIRStop", "RightIRStart", "RightIRStop",
+    "LeftIRSequence", "InvertibleSequence", "RightIRSequence", "PercentIdentity",
+]
+
+
 def irs_to_dataframe(irs: list[InvertedRepeat]) -> pd.DataFrame:
-    """Convert InvertedRepeat objects to a DataFrame."""
+    """Convert InvertedRepeat objects to a DataFrame.
+
+    The columns are always present, so that a table with no rows is
+    still written with a header and can be read back.
+    """
     rows = []
     for ir in irs:
         rows.append({
@@ -377,7 +387,7 @@ def irs_to_dataframe(irs: list[InvertedRepeat]) -> pd.DataFrame:
             "RightIRSequence": ir.right_seq,
             "PercentIdentity": round(ir.percent_identity, 2),
         })
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=IR_COLUMNS)
 
 
 def export_irs_tsv(ir_df: pd.DataFrame, out_dir: str) -> str:
@@ -459,7 +469,15 @@ def load_ir_table(ir_dir: str) -> pd.DataFrame:
         logger.info("No IRs.tsv found at %s (no inverted repeats detected)", ir_path)
         return pd.DataFrame()
 
-    df = pd.read_csv(ir_path, sep="\t", dtype={"IR_Chr": str})
+    try:
+        df = pd.read_csv(ir_path, sep="\t", dtype={"IR_Chr": str})
+    except pd.errors.EmptyDataError:
+        # written by an older version for a sample without any IR
+        logger.info("IR table %s is empty (no inverted repeats detected)", ir_path)
+        return pd.DataFrame()
+    if df.empty:
+        logger.info("No inverted repeats detected (%s)", ir_path)
+        return pd.DataFrame()
     for col in ("LeftIRStart", "LeftIRStop", "RightIRStart", "RightIRStop"):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -730,8 +748,10 @@ def combine_ir_tables(
             frames.append(remapped)
 
     if not frames:
-        logger.warning("No inverted repeats found across any samples.")
-        combined = pd.DataFrame()
+        logger.info("No inverted repeats found for this sample.")
+        combined = pd.DataFrame(
+            columns=IR_COLUMNS + ["sample_id", "hmm_profiles", "locus_tag", "hit_id"]
+        )
     else:
         combined = pd.concat(frames, ignore_index=True)
         combined = _deduplicate_ir_by_coords(combined)
@@ -1093,8 +1113,10 @@ def _find_core_occurrences(
 
     Returns a list of ``(start, end, strand)`` sorted by start, in
     0-based half-open coordinates of ``seq``.  Occurrences of a
-    palindromic core get strand ``"."``.  Overlapping occurrences on the
-    same strand are collapsed to the first one.
+    palindromic core get strand ``"."``, as do sites in which a forward
+    and a reverse occurrence overlap by at least half the core (a
+    palindromic site).  Overlapping occurrences on the same strand are
+    collapsed to the first one.
     """
     region = seq[region_start:region_end].upper()
     core = core.upper()
@@ -1112,7 +1134,19 @@ def _find_core_occurrences(
             pos = region.find(motif, pos + 1)
         if palindromic:
             break
-    return sorted(hits)
+
+    # A site that is itself (nearly) palindromic contains the core on both
+    # strands, offset by a few bases.  Report it once, without orientation.
+    merged: list[tuple[int, int, str]] = []
+    for hit in sorted(hits):
+        if merged:
+            prev = merged[-1]
+            overlap = min(prev[1], hit[1]) - max(prev[0], hit[0])
+            if hit[2] != prev[2] and overlap * 2 >= len(core):
+                merged[-1] = (prev[0], max(prev[1], hit[1]), ".")
+                continue
+        merged.append(hit)
+    return merged
 
 
 def _maximise_site_count(
@@ -1330,7 +1364,8 @@ def refine_sfx_sites(
         # Orient the core so that the leftmost site is on the + strand.
         if hits[0][2] == "-":
             core = _reverse_complement(core)
-            hits = [(s, e, "+" if st == "-" else "-") for s, e, st in hits]
+            flip = {"+": "-", "-": "+", ".": "."}
+            hits = [(s, e, flip[st]) for s, e, st in hits]
 
         # Two candidate clusters can resolve to the same sites (the IR
         # pairs of one shufflon may be more than --cluster-distance
