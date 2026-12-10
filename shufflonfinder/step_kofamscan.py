@@ -10,6 +10,7 @@ import csv
 import logging
 import os
 import re
+import shutil
 
 import pandas as pd
 
@@ -393,10 +394,16 @@ def run_ir_cds_kofamscan(
     kofamscan_path = None
     if written:
         kofamscan_path = os.path.join(outdir, f"{sample_id}_ir_cds_kofamscan.txt")
-        run_kofamscan(
-            fasta_path, kofamscan_path, ko_profiles_dir,
-            cpus=cpus, label=sample_id,
-        )
+        # exec_annotation defaults to ./tmp in the current directory, which
+        # collides between concurrent runs; use a per-sample directory.
+        tmp_dir = os.path.join(outdir, f"{sample_id}_kofamscan_tmp")
+        try:
+            run_kofamscan(
+                fasta_path, kofamscan_path, ko_profiles_dir,
+                cpus=cpus, tmp_dir=tmp_dir, label=sample_id,
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # Step 4: build combined table
     table = build_ir_cds_ko_table(all_rows, kofamscan_path)
