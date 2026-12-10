@@ -285,7 +285,13 @@ Tested on `einverted` 6.6.0, HMMER 3.4, Prokka 1.15.6. Ground truth for R64 and 
 
 No recognition site outside the truth set was reported for any plasmid.
 
-As a larger check without ground truth, 800 randomly chosen complete plasmids (Prokka annotations, sample-sheet mode) gave four shufflon-like windows, all in *E. coli* plasmids and all with the Rci core (`GTGCCAATCCGGT`, or `GCCAATCCGGT` where one site differs in the first two bases). Twenty-two other clusters with three or more core-sharing sites (iteron-like and other repeats) were not called.
+As a larger check without curated ground truth, 800 randomly chosen complete plasmids (Prokka annotations, sample-sheet mode) gave four shufflon-like windows, all in *E. coli* plasmids and all with the Rci core (`GTGCCAATCCGGT`, or `GCCAATCCGGT` where a site differs in the first two bases). Twenty-two other clusters with three or more core-sharing sites (iteron-like and other repeats) were not called.
+
+The same 800 sequences were scanned independently for the 10-mer `GCCAATCCGG` on both strands. Six plasmids have three or more occurrences within 2.5 kb of each other:
+
+- four have back-to-back site pairs; these are the four shufflon-like calls, with the same number of sites (7, 7, 6, 6);
+- one (CP042168.1) has six identical copies on one strand about 2 kb apart, which are direct repeats;
+- one (CP085531.1, *Vogesella* sp. XCS3) has eight sites that match the Rci consensus `GCCAATCCGGTNNNTGG`, three on one strand followed by five on the other, between a type II/IV secretion gene and a tyrosine recombinase gene. This is probably a shufflon of a different architecture and it is **not called**: every pair of opposite-strand sites is more than 750 bp apart, and there are no back-to-back sites (see [Limitations](#limitations)).
 
 To repeat the acceptance test:
 
@@ -294,12 +300,13 @@ shufflonfinder --input-fasta MF521836.2.fasta --outdir out/
 python tests/validate_reference.py out/MF521836.2 tests/data/TP114_MF521836.2_sites.tsv
 ```
 
-The seven shufflons used here are all Rci-type shufflons of IncI1, IncI2, IncIγ and IncK plasmids. The method does not use the Rci site sequence, but it has not been tested on other multiple-inversion systems.
+The seven shufflons used here are all Rci-type shufflons of IncI1, IncI2, IncIγ and IncK plasmids, in which neighbouring segments are separated by two back-to-back sites. Sensitivity has been measured only for that architecture. The method does not use the Rci site sequence, but the conditions under [Shufflon call](#shufflon-call) assume the architecture, and the CP085531.1 locus above shows that a multiple-inversion locus arranged differently is missed.
 
 
 ## Limitations
 
 - **Linear input.** Sequences are not treated as circular. A shufflon split by the start of a plasmid sequence is found only in part (if at all), and a recombinase gene within `--flank-bp` of a contig end has a shorter search region.
+- **Architecture.** A shufflon-like call needs back-to-back site pairs (junctions) between segments, as in IncI-type shufflons. A locus whose sites are all separated by segments, for example the probable shufflon of *Vogesella* plasmid CP085531.1 (site orientations `+ + + - - - - -`), is not called and is not otherwise flagged. No shufflon-like call is therefore not evidence that a sequence has no multiple-inversion system.
 - **Segment length.** `einverted -maxrepeat 750` limits the pairs that seed a cluster to arms less than 750 bp apart. Sites farther out are still found once a core is known, as long as consecutive sites are within 1 kb of each other.
 - **Exact core.** A site must contain the core exactly. A degenerate site that differs within the core is not reported.
 - **Two seed pairs.** A cluster needs two IR pairs that both contain the core. A shufflon in which `einverted` reports fewer is missed.
