@@ -285,6 +285,8 @@ Tested on `einverted` 6.6.0, HMMER 3.4, Prokka 1.15.6. Ground truth for R64 and 
 
 No recognition site outside the truth set was reported for any plasmid.
 
+As a larger check without ground truth, 800 randomly chosen complete plasmids (Prokka annotations, sample-sheet mode) gave four shufflon-like windows, all in *E. coli* plasmids and all with the Rci core (`GTGCCAATCCGGT`, or `GCCAATCCGGT` where one site differs in the first two bases). Twenty-two other clusters with three or more core-sharing sites (iteron-like and other repeats) were not called.
+
 To repeat the acceptance test:
 
 ```bash
