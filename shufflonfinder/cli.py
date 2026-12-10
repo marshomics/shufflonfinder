@@ -22,6 +22,7 @@ Usage:
 """
 
 import argparse
+import atexit
 import importlib.resources
 import logging
 import os
@@ -286,6 +287,16 @@ def main(argv=None):
     samples = resolve_samples(args)
     logger.info("Loaded %d sample(s)", len(samples))
 
+    seen_ids: set[str] = set()
+    for sample in samples:
+        if sample.sample_id in seen_ids:
+            logger.error(
+                "Duplicate sample ID '%s' (e.g. x.fa and x.fasta in one "
+                "directory). Sample IDs must be unique.", sample.sample_id,
+            )
+            sys.exit(1)
+        seen_ids.add(sample.sample_id)
+
     # ---- Per-sample directory trees ----
     # Structure: outdir/<sample_id>/01_prokka/, 02_hmmsearch/, …, 07_shufflon_windows/
     # Shared resources (HMM profiles) stay at outdir level.
@@ -360,6 +371,7 @@ def main(argv=None):
 
     # Prepared profiles go into a temp directory (cleaned up on exit)
     _hmm_tmpdir = tempfile.mkdtemp(prefix="shufflonfinder_hmm_")
+    atexit.register(shutil.rmtree, _hmm_tmpdir, ignore_errors=True)
     profiles = prepare_hmm_profiles(hmm_dir, _hmm_tmpdir)
     logger.info("Searching %d HMM profiles against %d samples", len(profiles), len(samples))
 

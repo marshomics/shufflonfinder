@@ -149,6 +149,29 @@ def test_tblout_profile_name_with_double_underscore_in_sample(tmp_path):
     assert list(df["hmm_profile"]) == ["PF00589"]
 
 
+def test_hmm_profiles_survive_gff_round_trip(tmp_path):
+    """All matching profiles must reach the summary table (';' is the GFF3
+    attribute separator, so a ';'-joined list was truncated to its first item)."""
+    from shufflonfinder.sample_sheet import Sample
+    gff = tmp_path / "s.gff"
+    gff.write_text("c1\tProdigal\tCDS\t101\t400\t.\t+\t0\tID=P1;product=recombinase\n")
+    hits = pd.DataFrame({
+        "target_name": ["P1", "P1", "P1"], "genome": ["S"] * 3,
+        "hmm_profile": ["PF00589", "SSF56349", "G3DSA_1.10.443.10"],
+    })
+    files = step_gff.hmm_hits_to_gff(hits, [Sample("S", gff_path=str(gff))], str(tmp_path / "out"))
+    attrs = open(files["S"]).read().rstrip("\n").split("\t")[8]
+    parsed = step_gff._parse_gff_attributes(attrs)
+    assert parsed["hmm_profiles"] == "G3DSA_1.10.443.10,PF00589,SSF56349"
+    assert all("=" in part for part in attrs.split(";"))
+    feat = Feature("c1", "shufflonfinder", "hmm_hit", 100, 400, "+", attrs)
+    cds = Feature("c1", "Prodigal", "CDS", 100, 400, "+", "ID=P1;product=recombinase")
+    win = step_gff.ShufflonWindow("S", "w1", "c1", 0, 500, 1, cds_features=[cds], hmm_hit_features=[feat])
+    df = step_gff.shufflon_windows_to_tsv([win], str(tmp_path / "summary.tsv"))
+    assert df.loc[0, "hmm_profiles"] == "G3DSA_1.10.443.10;PF00589;SSF56349"
+    assert bool(df.loc[0, "is_hmm_hit"])
+
+
 # --------------------------------------------------------------------------
 # core motif
 # --------------------------------------------------------------------------

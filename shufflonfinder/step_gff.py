@@ -89,6 +89,9 @@ def hmm_hits_to_gff(
                     continue
 
                 profiles = profiles_per_gene.get((sample_id, protein_id), row["hmm_profile"])
+                # ';' separates attributes in GFF3; multiple values of one
+                # attribute are separated by ','.
+                profiles = str(profiles).replace(";", ",")
 
                 attrs = (
                     f"ID=hmm_hit_{cds.locus_tag};"
@@ -1070,7 +1073,8 @@ def shufflon_windows_to_tsv(
         for hmm in win.hmm_hit_features:
             attrs = hmm.parsed_attributes
             tag = attrs.get("locus_tag", "")
-            profiles = attrs.get("hmm_profiles", "")
+            # comma-separated in the GFF attribute; semicolon-separated in the table
+            profiles = attrs.get("hmm_profiles", "").replace(",", ";")
             if tag:
                 hmm_lookup[tag] = profiles
 
