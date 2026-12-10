@@ -642,11 +642,13 @@ def main(argv=None):
             shufflon_windows_to_tsv(
                 shuf_wins,
                 os.path.join(sd["windows"], "shufflon_like_summary.tsv"),
+                contig_names=sample.contig_names,
             )
         if inv_wins:
             shufflon_windows_to_tsv(
                 inv_wins,
                 os.path.join(sd["windows"], "inverton_like_summary.tsv"),
+                contig_names=sample.contig_names,
             )
 
     # ==================================================================

@@ -16,6 +16,9 @@ class Sample:
     faa_path: str = ""        # protein FASTA (Prokka output)
     gff_path: str = ""        # GFF3 annotation (Prokka output)
     needs_prokka: bool = True  # True if Prokka has not been run yet
+    # Prokka --compliant renames contigs (gnl|Prokka|XXXX_1 ...).  Maps the
+    # contig ID used in the annotation back to the ID in the input FASTA.
+    contig_names: dict[str, str] = field(default_factory=dict)
 
     def validate(self) -> None:
         """Check that all required file paths exist."""

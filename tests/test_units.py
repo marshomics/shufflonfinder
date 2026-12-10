@@ -172,6 +172,20 @@ def test_hmm_profiles_survive_gff_round_trip(tmp_path):
     assert bool(df.loc[0, "is_hmm_hit"])
 
 
+def test_contig_names_are_mapped_back(tmp_path):
+    from shufflonfinder.step_prokka import map_contig_names
+    orig = tmp_path / "in.fa"
+    orig.write_text(">tiny\n" + "A" * 150 + "\n>plasmid_A some description\n" + "ACGT" * 100 + "\n>chrB\n" + "AC" * 300 + "\n")
+    prok = tmp_path / "out.fna"
+    prok.write_text(">gnl|Prokka|X_1\n" + "ACGT" * 100 + "\n>gnl|Prokka|X_2\n" + "AC" * 300 + "\n")
+    assert map_contig_names(str(orig), str(prok)) == {
+        "gnl|Prokka|X_1": "plasmid_A", "gnl|Prokka|X_2": "chrB",
+    }
+    # lengths that do not agree give no mapping rather than a wrong one
+    prok.write_text(">gnl|Prokka|X_1\n" + "ACGT" * 99 + "\n>gnl|Prokka|X_2\n" + "AC" * 300 + "\n")
+    assert map_contig_names(str(orig), str(prok)) == {}
+
+
 # --------------------------------------------------------------------------
 # core motif
 # --------------------------------------------------------------------------

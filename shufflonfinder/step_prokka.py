@@ -6,7 +6,36 @@ import os
 import shutil
 
 from .sample_sheet import Sample
+from .step_flanking import parse_fasta_file
 from .utils import ensure_dir, run_cmd
+
+# Prokka --compliant implies --mincontiglen 200: shorter contigs are dropped.
+_PROKKA_COMPLIANT_MIN_CONTIG = 200
+
+
+def map_contig_names(input_fna: str, prokka_fna: str) -> dict[str, str]:
+    """Map Prokka's contig IDs back to the IDs of the input FASTA.
+
+    Prokka --compliant renames contigs to ``gnl|Prokka|<tag>_<n>``, keeps
+    their order and drops contigs shorter than 200 bp.  The mapping is
+    built by position and verified by sequence length; if the two files
+    cannot be reconciled an empty dict is returned (and a warning logged)
+    rather than a possibly wrong mapping.
+    """
+    original = [
+        (cid, len(seq)) for cid, seq in parse_fasta_file(input_fna).items()
+        if len(seq) >= _PROKKA_COMPLIANT_MIN_CONTIG
+    ]
+    renamed = [(cid, len(seq)) for cid, seq in parse_fasta_file(prokka_fna).items()]
+    if len(original) != len(renamed) or any(
+        o_len != r_len for (_, o_len), (_, r_len) in zip(original, renamed)
+    ):
+        logger.warning(
+            "Could not reconcile contigs of %s with Prokka output %s; "
+            "original contig names will not be reported", input_fna, prokka_fna,
+        )
+        return {}
+    return {r_id: o_id for (o_id, _), (r_id, _) in zip(original, renamed)}
 
 logger = logging.getLogger("shufflonfinder")
 
@@ -45,7 +74,16 @@ def run_prokka(sample: Sample, outdir: str, cpus: int = 4) -> Sample:
 
     sample.faa_path = os.path.join(outdir, f"{sample.sample_id}.faa")
     sample.gff_path = os.path.join(outdir, f"{sample.sample_id}.gff")
-    sample.fna_path = os.path.join(outdir, f"{sample.sample_id}.fna")
+    prokka_fna = os.path.join(outdir, f"{sample.sample_id}.fna")
+    if os.path.isfile(prokka_fna):
+        sample.contig_names = map_contig_names(input_fna, prokka_fna)
+        if sample.contig_names:
+            names_path = os.path.join(outdir, f"{sample.sample_id}.contig_names.tsv")
+            with open(names_path, "w") as fh:
+                fh.write("contig\tcontig_original\n")
+                for new_id, old_id in sample.contig_names.items():
+                    fh.write(f"{new_id}\t{old_id}\n")
+    sample.fna_path = prokka_fna
     sample.needs_prokka = False
 
     # Verify outputs exist

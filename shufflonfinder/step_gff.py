@@ -1020,6 +1020,7 @@ def extract_shufflon_windows(
 def shufflon_windows_to_tsv(
     windows: list[ShufflonWindow],
     output_path: str,
+    contig_names: dict[str, str] | None = None,
 ) -> pd.DataFrame:
     """Write a summary table of all shufflon windows with IR, CDS, and HMM hit details.
 
@@ -1031,6 +1032,10 @@ def shufflon_windows_to_tsv(
     Args:
         windows: List of ShufflonWindow objects.
         output_path: Where to write the TSV.
+        contig_names: Optional map from annotation contig ID to the contig
+            ID in the user's input FASTA (Prokka renames contigs).  Fills
+            the ``contig_original`` column; without it that column
+            repeats ``contig``.
 
     Returns:
         The summary DataFrame.
@@ -1089,6 +1094,7 @@ def shufflon_windows_to_tsv(
             "sample_id": win.sample_id,
             "window_id": win.window_id,
             "contig": win.contig,
+            "contig_original": (contig_names or {}).get(win.contig, win.contig),
             "window_start": win.window_start + 1,  # 1-based
             "window_end": win.window_end,
             "window_length_bp": win.window_end - win.window_start,
