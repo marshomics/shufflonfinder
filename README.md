@@ -4,112 +4,95 @@
   <img src="shufflon_pipeline.png" alt="shufflonfinder pipeline overview" width="100%"/>
 </p>
 
-Annotate shufflon structures in bacterial genomes. Searches predicted proteins against a library of HMM profiles targeting shufflon-associated recombinases (e.g. Rci), extracts flanking DNA around each hit, detects inverted repeats in those flanking regions using EMBOSS einverted, applies motif-based refinement to recover sfx recognition sites missed by pairwise alignment, filters for dense IR clusters, and produces merged GFF annotations with windowed output and gene-organisation plots for each candidate shufflon locus.
+Annotate shufflons in bacterial genomes and plasmids. A shufflon is a set of contiguous DNA segments that a site-specific recombinase (Rci in IncI plasmids) inverts independently or in groups; each segment is delimited by short recognition sites that share a conserved core. ShufflonFinder searches predicted proteins for site-specific recombinases, looks for inverted repeats in the DNA around each hit with EMBOSS `einverted`, derives the conserved core shared by those repeats, reports every occurrence of the core as a strand-aware recognition site, and calls a shufflon when the sites are laid out as contiguous invertible segments. Each locus is written as a GFF window with a gene-organisation plot.
+
+The pipeline also lists inverted-repeat pairs that lie next to a recombinase gene without forming a shufflon ("inverton-like" windows). These are unverified candidates; see [Interpreting the two categories](#interpreting-the-two-categories).
 
 
 ## How it works
 
-The pipeline runs up to ten steps in sequence:
+1. **Prokka** annotates raw genome FASTAs to produce protein sequences (.faa), gene coordinates (.gff) and contigs (.fna). Skipped when you supply pre-annotated inputs.
 
-1. **Prokka** annotates raw genome FASTAs to produce protein sequences (.faa), gene coordinates (.gff), and contigs (.fna). Skipped when you supply pre-annotated inputs via a sample sheet.
+2. **HMM search** runs `hmmsearch` for each bundled profile against each sample's proteins. The profiles model tyrosine and serine site-specific recombinases (integrases, invertases, resolvases). Hits at or above `--bitscore` are kept; a protein matching several profiles gives one entry listing all of them.
 
-2. **HMM search** decompresses all `.hmm.gz` profiles from the bundled `hmms/` directory, prepares them with `hmmpress`, and runs `hmmsearch` for each profile against each sample's proteins. The profiles target shufflon-associated recombinases (Rci family) and related mobile element components. Results are pooled and filtered by a bitscore threshold. Proteins matching multiple profiles are deduplicated so each protein produces one entry (with all matching profiles recorded).
+3. **Flanking extraction** maps each hit protein to its coordinates through the GFF and extracts the gene plus `--flank-bp` (default 5 kb) on each side.
 
-3. **Flanking extraction** maps each hit protein back to its genomic coordinates through the Prokka GFF, then pulls ±5 kb of DNA (configurable) from the genome FASTA on each side of the CDS. The output is a multi-record FASTA plus a metadata TSV tracking the coordinate mappings.
+4. **Inverted repeat detection** runs `einverted` at two thresholds (51 and 75) on each flanking region *and on its reverse complement*, pools the hits with coordinate-based deduplication, and computes percent identity between arms. Both orientations are searched because `einverted` does not report the same repeats for a sequence and its reverse complement; without this the result would depend on which strand was deposited. Coordinates are translated back to the contig.
 
-4. **Inverted repeat detection** runs EMBOSS `einverted` at two sensitivity thresholds (51 and 75) on the flanking FASTAs, merges the results with coordinate-based deduplication (preserving distinct pairs in dense clusters), extracts arm sequences, and computes percent identity between arms. IR coordinates are then translated from flanking-region-local back to genome-absolute positions.
+5. **Candidate clusters.** IR pairs are filtered by arm length and identity and clustered by proximity (`--cluster-distance`). A cluster with at least `--min-ir-pairs` pairs (default 2) and a density of at least `--min-ir-density` pairs/kb becomes a candidate.
 
-5. **Shufflon candidate filtering** clusters nearby IRs on each contig using density-based gap chaining with `--cluster-distance` (default 1000 bp). Clusters with fewer than `--min-ir-pairs` (default 3) IR pairs or density below `--min-ir-density` (default 1.0 pairs/kb) are discarded. Remaining clusters must have at least one IR arm overlapping a coding sequence.
+6. **Recognition sites.** For each candidate cluster the conserved core is derived from the repeat arms: the longest k-mer (≥ `--min-core-length`, default 10 bp) present in both arms of the largest number of pairs, compared in a strand-independent way. The core is then trimmed to the longest sub-motif shared by the largest number of sites, and every exact occurrence in the cluster region is reported as a recognition site with its strand. The search continues outward from each newly found site until no more are found.
 
-6. **Motif-based sfx refinement** derives a core recognition motif from the arms detected in each cluster, then scans the surrounding genomic sequence for additional sfx sites that einverted missed. einverted finds IR pairs by pairwise alignment, so it only detects sfx combinations with sufficient identity to each other; cross-type sfx pairings (e.g. sfxA vs. sfxD') that share the conserved core but diverge in flanking bases are often missed. Extended pairs — einverted artifacts where an arm bridges across two adjacent sfx sites — are identified using a median-based arm-length ratio test (>1.4× the cluster median) and replaced with the individual sites they span. Newly discovered sites that lack a detected partner are stored as unpaired recognition sites.
+7. **GFF generation and merging** adds `hmm_hit`, `inverted_repeat` and `recognition_site` features to the annotation GFF.
 
-7. **GFF generation and merging** converts both HMM hits and the surviving IRs into GFF3 features, then inserts them into the Prokka GFF between the annotation lines and the embedded FASTA section.
+8. **Window extraction and classification.** Each cluster is classified as:
 
-8. **Window extraction and classification** groups IR features by cluster (shufflon candidates carry a `cluster_id`; remaining quality-filtered IRs are grouped by proximity) and classifies each group into one of two categories:
+   * **Shufflon-like** when its recognition sites follow the shufflon architecture (see [Shufflon call](#shufflon-call)).
+   * **Inverton-like** when it is not shufflon-like but at least one complete IR pair lies within 2000 bp of an HMM-hit CDS.
 
-   * **Shufflon-like** — at least `--min-ir-pairs` (default 3) complete pairs *and* every consecutive pair (sorted by position) is adjacent within 10 bp. This captures the R64/TP114-style organisation where sfx recognition sites sit at cassette boundaries in quick succession.
-   * **Inverton-like** — at least one complete IR pair within 2000 bp of an HMM-hit CDS. This captures simpler invertible elements near a recombinase that don't have the tightly packed multi-cassette layout of a shufflon.
+   Other clusters are skipped. Each window GFF carries `inverted_repeat`, `recognition_site`, `hmm_hit`, `CDS` and `invertible_segment` features.
 
-   Windows matching neither category are skipped. Each window GFF carries four annotation tracks: `inverted_repeat`, `hmm_hit`, `CDS`, and `invertible_segment`. Shufflon-like and inverton-like windows are written to separate subdirectories under `07_shufflon_windows/`.
+9. **Plots.** One PNG and one SVG per window: recognition sites (black) and inverted repeats (one colour per pair) above the gene line, CDS and recombinase on it, invertible segments below.
 
-9. **Plot generation** produces PNG and SVG gene-organisation figures for each window GFF (both shufflon-like and inverton-like) using [dna_features_viewer](https://github.com/Edinburgh-Genome-Foundry/DnaFeaturesViewer). Each plot has three visual tracks: inverted repeats as directional arrows above the annotation line, CDS and recombinase as directional arrows on the main line, and invertible segments as undirectional boxes below. Each IR pair gets a distinct colour (parsed from the feature name, e.g. `inverted_repeat_01_FOR`/`inverted_repeat_01_REV`), so overlapping pairs are visually distinguishable even when drawn on the same line. Other features are colour-coded by category: recombinases (red), invertible segments (orange), CDS containing inverted repeats (teal), and other CDS (grey). Identification is via legend only.
-
-10. **KOfamscan on IR-overlapping CDS** (optional, requires `--ko-profiles-dir`) identifies CDS that overlap at least one inverted repeat arm within each shufflon-like or inverton-like window, extracts those protein sequences from the Prokka `.faa`, and runs [KOfamscan](https://github.com/takaram/kofam_scan) (`exec_annotation`) on the extracted subset. The results are combined into a per-sample table listing each IR-overlapping CDS with its Prokka annotation, KO accession (where assigned), and window category (`shufflon_like` or `inverton_like`). This table is written to `07_shufflon_windows/`.
+10. **KOfamscan on IR-overlapping CDS** (optional, `--ko-profiles-dir`) extracts the proteins of CDS that overlap an inverted repeat or recognition site in any window and runs KOfamscan on them.
 
 
 ## Prerequisites
 
-[Conda](https://docs.conda.io/en/latest/) or [mamba](https://mamba.readthedocs.io/). Everything else is installed automatically.
+[Conda](https://docs.conda.io/en/latest/) or [mamba](https://mamba.readthedocs.io/).
 
-External tools (installed via conda):
+External tools (installed by `environment.yml`):
 
 - [Prokka](https://github.com/tseemann/prokka) >= 1.14
 - [HMMER](http://hmmer.org/) >= 3.3
 - [EMBOSS](http://emboss.sourceforge.net/) >= 6.6 (provides `einverted`)
 
-Optional external tools (for KO annotation of IR-containing CDS):
+Optional: [KOfamscan](https://github.com/takaram/kofam_scan) (`exec_annotation`), only for `--ko-profiles-dir`.
 
-- [KOfamscan](https://github.com/takaram/kofam_scan) — provides `exec_annotation`. Required only when using `--ko-profiles-dir`. Follow the [KOfamscan README](https://github.com/takaram/kofam_scan#usage) to download the KO profiles and ko_list file.
-
-Python libraries (installed via pip):
-
-- Python >= 3.9
-- Biopython >= 1.80
-- pandas >= 1.5
-- [dna_features_viewer](https://github.com/Edinburgh-Genome-Foundry/DnaFeaturesViewer) >= 3.1
-- matplotlib >= 3.5
+Python >= 3.10 with Biopython >= 1.80, pandas >= 1.5, matplotlib >= 3.5 and [dna_features_viewer](https://github.com/Edinburgh-Genome-Foundry/DnaFeaturesViewer) >= 3.1.
 
 
 ## Installation
 
 ```bash
-git clone https://github.com/your-org/shufflonfinder.git
+git clone https://github.com/marshomics/shufflonfinder.git
 cd shufflonfinder
 
 conda env create -f environment.yml
 conda activate shufflonfinder
 ```
 
-The `environment.yml` installs all conda packages, pip packages, and shufflonfinder itself (via `pip install -e .`) in one step. After activation, the `shufflonfinder` command is available on your PATH.
-
-Verify everything installed correctly:
+`environment.yml` installs the conda packages, the pip packages and shufflonfinder itself (`pip install -e .`). Check the installation:
 
 ```bash
 shufflonfinder --help
 prokka --version
-hmmsearch -h | head -1
-einverted --help
-python -c "import dna_features_viewer; print(dna_features_viewer.__version__)"
+hmmsearch -h | head -2
+einverted -version
+python -m pytest tests        # needs: pip install pytest
 ```
 
-The 41 HMM profiles ship with the package in `shufflonfinder/hmms/`. No additional downloads are needed.
+The 33 HMM profiles ship with the package in `shufflonfinder/hmms/`.
 
 ### KOfamscan setup (optional)
 
-KOfamscan is only needed if you want KO annotation of IR-overlapping CDS. Install it and download the profile database:
-
 ```bash
-# Install KOfamscan (see https://github.com/takaram/kofam_scan)
-conda install -c bioconda kofam_scan
+conda install -c conda-forge -c bioconda kofamscan
 
-# Download KO profiles (this takes a while — ~4 GB)
-wget ftp://ftp.genome.jp/pub/db/kofam/profiles.tar.gz
-wget ftp://ftp.genome.jp/pub/db/kofam/ko_list.gz
-tar xzf profiles.tar.gz
-gunzip ko_list.gz
-
-# The resulting directory should contain profiles/ and ko_list:
-ls ko_profiles/
-# -> ko_list  profiles/
+mkdir ko_profiles && cd ko_profiles
+wget https://www.genome.jp/ftp/db/kofam/profiles.tar.gz
+wget https://www.genome.jp/ftp/db/kofam/ko_list.gz
+tar xzf profiles.tar.gz && gunzip ko_list.gz
+ls        # -> ko_list  profiles/
 ```
 
-Then pass `--ko-profiles-dir ko_profiles/` when running shufflonfinder.
+Then pass `--ko-profiles-dir ko_profiles/`.
 
 
 ## Quick start
 
 ```bash
-# Single genome
+# Single genome or plasmid
 shufflonfinder --input-fasta my_genome.fna --outdir results/
 
 # Directory of genomes, 8 threads per tool
@@ -125,22 +108,17 @@ shufflonfinder --input-fasta genomes/ --outdir results/ --ko-profiles-dir ko_pro
 
 ## Usage
 
-### From raw genome FASTAs
+### From genome FASTAs
 
-Pass a single FASTA file or a directory of FASTAs. Prokka runs automatically.
+Pass one FASTA file or a directory. Recognised extensions: `.fasta`, `.fa`, `.fna`, each optionally `.gz`. The sample ID is the file name without the extension and must be unique.
 
-```bash
-shufflonfinder \
-    --input-fasta genomes/ \
-    --outdir results/ \
-    --cpus 8
-```
+Prokka is run with `--compliant`, which renames contigs to `gnl|Prokka|<tag>_<n>` and drops contigs shorter than 200 bp. Output coordinates refer to the renamed contigs; the summary tables carry the input name in `contig_original`, and the full mapping is written to `01_prokka/<sample_id>.contig_names.tsv`.
 
-Recognized FASTA extensions: `.fasta`, `.fa`, `.fna` (and `.gz` versions of each).
+With `--skip-prokka`, files `<name>.faa` and `<name>.gff` must sit next to each `<name>.<ext>` FASTA.
 
 ### From pre-annotated samples
 
-If Prokka (or a compatible annotator) has already been run, provide a tab-separated sample sheet with these columns:
+Provide a tab-separated sample sheet:
 
 ```
 sample_id	fna_path	faa_path	gff_path
@@ -148,155 +126,179 @@ genome_001	/data/genome_001.fna	/data/genome_001.faa	/data/genome_001.gff
 genome_002	/data/genome_002.fna	/data/genome_002.faa	/data/genome_002.gff
 ```
 
-```bash
-shufflonfinder \
-    --sample-sheet samples.tsv \
-    --outdir results/
-```
+Requirements for the annotation files:
 
-All paths in the sample sheet must be absolute or resolvable from the working directory.
+- protein IDs in the `.faa` equal the `ID=` attribute of the corresponding `CDS` rows in the `.gff`;
+- contig names in the `.gff` equal those in the `.fna`;
+- the `.gff` may or may not contain an embedded `##FASTA` section (the `.fna` is used when it does not).
+
+Contig names need not be unique across samples.
 
 ### Custom HMM profiles
 
-To use your own profiles instead of the bundled set:
-
 ```bash
-shufflonfinder \
-    --input-fasta genomes/ \
-    --hmm-dir /path/to/my_hmms/ \
-    --outdir results/
+shufflonfinder --input-fasta genomes/ --hmm-dir /path/to/my_hmms/ --outdir results/
 ```
 
-The directory can contain `.hmm` or `.hmm.gz` files. Each file should hold one HMM profile.
+The directory can contain `.hmm` or `.hmm.gz` files, one profile per file. File names must not contain `__`.
 
 
 ## Options
 
 ```
---input-fasta PATH    Genome FASTA file or directory (mutually exclusive with --sample-sheet)
---sample-sheet PATH   TSV with columns: sample_id, fna_path, faa_path, gff_path
---outdir PATH         Output directory (required)
---hmm-dir PATH        Directory of .hmm/.hmm.gz profiles (default: bundled profiles)
---cpus INT            Threads per tool invocation (default: 4)
---bitscore FLOAT      Minimum HMM bitscore to keep a hit (default: 25.0)
---flank-bp INT        DNA to extract on each side of a hit protein, in bp (default: 5000)
---window-size INT     Max distance in bp for window extraction context (default: 3000)
---min-ir-arm-length INT   Minimum IR arm length in bp to keep (default: 13)
---max-ir-arm-length INT   Maximum IR arm length in bp to keep (default: 35)
+--input-fasta PATH        Genome FASTA file or directory (mutually exclusive with --sample-sheet)
+--sample-sheet PATH       TSV with columns: sample_id, fna_path, faa_path, gff_path
+--outdir PATH             Output directory (required)
+--hmm-dir PATH            Directory of .hmm/.hmm.gz profiles (default: bundled profiles)
+--cpus INT                Threads per tool invocation (default: 4)
+--bitscore FLOAT          Minimum HMM bitscore to keep a hit (default: 25.0)
+--flank-bp INT            DNA extracted on each side of a hit protein, bp (default: 5000)
+--window-size INT         Distance for grouping unclustered IRs and attaching HMM hits to a window (default: 3000)
+--min-ir-arm-length INT   Minimum IR arm length, bp (default: 13)
+--max-ir-arm-length INT   Maximum IR arm length reported, bp (default: 35)
 --min-ir-identity FLOAT   Minimum percent identity between IR arms (default: 85.0)
---min-ir-pairs INT        Minimum IR pairs per cluster to qualify as shufflon candidate (default: 3)
---cluster-distance INT    Max gap between IR pairs for chaining into one cluster (default: 1000)
+--min-ir-pairs INT        Minimum IR pairs for a cluster to become a candidate (default: 2)
+--min-sites INT           Minimum recognition sites for a shufflon-like call (default: 3)
+--min-core-length INT     Minimum length of the conserved core motif, bp (default: 10)
+--cluster-distance INT    Maximum gap between IR pairs chained into one cluster (default: 1000)
 --min-ir-density FLOAT    Minimum IR pairs per kilobase in a cluster (default: 1.0)
---skip-prokka         Skip Prokka even for FASTA inputs
---ko-profiles-dir PATH  KOfamscan profile directory (must contain profiles/ and ko_list)
--v                    Verbose output (use -vv for debug)
--q                    Quiet mode (errors only)
+--skip-prokka             Use <name>.faa / <name>.gff next to each input FASTA instead of running Prokka
+--ko-profiles-dir PATH    KOfamscan profile directory (must contain profiles/ and ko_list)
+-v                        Debug messages (default level is INFO)
+-q                        Errors only
 ```
 
 
 ## Output structure
 
-Each sample gets its own top-level directory.
-
 ```
 results/
 └── <sample_id>/
     ├── 01_prokka/                             # Prokka outputs (when run)
-    │   ├── <sample_id>.faa
-    │   ├── <sample_id>.gff
-    │   └── ...
+    │   ├── <sample_id>.faa / .gff / .fna ...
+    │   └── <sample_id>.contig_names.tsv       # Prokka contig ID -> input contig ID
     ├── 02_hmmsearch/
     │   ├── results/                           # Per-profile .tblout files
-    │   └── hmm_hits.tsv                       # Hits above bitscore threshold
+    │   └── hmm_hits.tsv                       # Hits above the bitscore threshold
     ├── 03_flanking/
-    │   ├── <sample_id>_flanking.fasta         # Flanking DNA FASTA
-    │   └── flanking_regions.tsv               # Coordinate mappings
+    │   ├── <sample_id>_flanking.fasta
+    │   └── flanking_regions.tsv
     ├── 04_inverted_repeats/
-    │   ├── IRs_remapped.tsv                   # All IRs in genome-absolute coords
-    │   └── IRs_filtered.tsv                   # After arm-length + identity filters
+    │   ├── IRs_remapped.tsv                   # All IR pairs, contig coordinates
+    │   └── IRs_filtered.tsv                   # After arm-length and identity filters
     ├── 05_shufflon_filter/
-    │   └── IRs_shufflon_candidates.tsv        # After density + CDS + motif refinement
+    │   ├── IRs_shufflon_candidates.tsv        # IR pairs in candidate clusters
+    │   └── recognition_sites.tsv              # Core-motif sites of candidate clusters
     ├── 06_gff/
-    │   ├── hmm_hits/                          # HMM hit features as GFF
-    │   ├── ir/                                # IR features as GFF
-    │   └── merged/                            # Prokka + HMM + IR merged GFF
+    │   ├── hmm_hits/  ir/  merged/            # Feature GFFs and the merged annotation
     └── 07_shufflon_windows/
-        ├── shufflon_like_summary.tsv          # Summary table (shufflon-like windows)
-        ├── inverton_like_summary.tsv          # Summary table (inverton-like windows)
-        ├── shufflon_like/
-        │   ├── gffs/                          # Per-window GFF+FASTA files
-        │   │   └── <sample_id>_contig_*_window_*.gff
-        │   └── plots/                         # Per-window .png and .svg plots
-        │       └── <sample_id>_contig_*_window_*.png
-        ├── inverton_like/
-        │   ├── gffs/                          # Per-window GFF+FASTA files
-        │   │   └── <sample_id>_contig_*_window_*.gff
-        │   └── plots/                         # Per-window .png and .svg plots
-        │       └── <sample_id>_contig_*_window_*.png
-        ├── <sample_id>_ir_cds_ko.tsv          # IR-CDS with KO accessions (when --ko-profiles-dir set)
-        ├── <sample_id>_ir_cds.faa             # Extracted IR-CDS proteins
-        └── <sample_id>_ir_cds_kofamscan.txt   # Raw KOfamscan output
+        ├── shufflon_like_summary.tsv
+        ├── inverton_like_summary.tsv
+        ├── shufflon_like/{gffs,plots}/
+        ├── inverton_like/{gffs,plots}/
+        ├── <sample_id>_ir_cds_ko.tsv          # with --ko-profiles-dir
+        ├── <sample_id>_ir_cds.faa
+        └── <sample_id>_ir_cds_kofamscan.txt
 ```
+
+Summary files are written only when at least one window of that category exists.
+
+### Coordinates
+
+All `.tsv` tables in `04_inverted_repeats/` and `05_shufflon_filter/` use 0-based starts and exclusive ends (`sequence[start:stop]` is the feature). GFF files and the summary tables in `07_shufflon_windows/` use 1-based inclusive coordinates. Window GFFs are in window-local coordinates; the header line `#shufflonfinder ... window_start=` and the summary table give the contig position.
 
 ### Key output files
 
-`02_hmmsearch/hmm_hits.tsv` lists every protein hit for the sample across all profiles. Columns include `target_name` (protein ID), `hmm_profile`, `full_sequence_bitscore`, and `genome` (sample ID).
+`07_shufflon_windows/shufflon_like_summary.tsv` and `inverton_like_summary.tsv` — one row per CDS in a window. Window-level columns: `sample_id`, `window_id`, `contig`, `contig_original`, `window_start`, `window_end`, `window_length_bp`, `n_ir_pairs`, `ir_coords`, `n_recognition_sites`, `recognition_site_coords` (`start-end(strand)`), `core_motif`, `site_architecture`, `n_invertible_segments`, `invertible_segment_coords`. CDS-level columns: `locus_tag`, `cds_start`, `cds_end`, `strand`, `product`, `cds_source`, `is_hmm_hit`, `hmm_profiles` (semicolon-separated), `gff_path`.
 
-`03_flanking/flanking_regions.tsv` records the genomic coordinates of each flanking region, the CDS it surrounds, which HMM profiles matched, and the extracted sequence length.
+`site_architecture` lists the sites left to right by strand, with the gap between consecutive sites given as `J` (junction, ≤20 bp), `S` (segment, ≥100 bp) or `x` (neither). TP114 reads `+ S - J + S - J + S - J + S -`.
 
-`04_inverted_repeats/IRs_remapped.tsv` contains all detected inverted repeats with coordinates translated back to the original contigs, plus arm sequences and percent identity.
+`05_shufflon_filter/recognition_sites.tsv` — one row per recognition site: `sample_id`, `IR_Chr` (contig), `cluster_id`, `SiteStart`, `SiteStop`, `Strand`, `SiteSequence`, `core_motif`, `n_supporting_pairs` (IR pairs whose two arms both contain the core), `in_einverted_arm` (False for sites that no reported `einverted` arm covers).
 
-`05_shufflon_filter/IRs_shufflon_candidates.tsv` contains the final set of IR pairs after density-based clustering, CDS overlap filtering, and motif-based sfx refinement. Includes `cluster_id` assignments and `unpaired_site` flags for recognition sites discovered by motif search that lack a detected partner arm.
+`05_shufflon_filter/IRs_shufflon_candidates.tsv` — IR pairs of candidate clusters with `cluster_id`.
 
-`07_shufflon_windows/shufflon_like_summary.tsv` and `inverton_like_summary.tsv` are the main results tables (one per category). Each row represents one CDS feature within a window. Columns include `sample_id`, `window_id`, `contig`, `window_start`, `window_end`, `window_length_bp`, `n_ir_pairs`, `ir_coords` (compact coordinate string for all IR pairs in the window), `locus_tag` (Prokka ID), `cds_start`, `cds_end`, `strand`, `product` (Prokka annotation), `cds_source`, `is_hmm_hit` (True if this CDS is the gene that triggered the HMM search), `hmm_profiles` (semicolon-separated profiles that matched, empty for non-hit genes), and `gff_path` (path to the per-window GFF+FASTA file).
-
-`07_shufflon_windows/shufflon_like/gffs/` and `inverton_like/gffs/` each contain one GFF+FASTA file per detected window. Each GFF has four annotation tracks: `inverted_repeat` features (from einverted or motif_search, named `inverted_repeat_NN_FOR`/`inverted_repeat_NN_REV`), `hmm_hit` features (the recombinase gene), `CDS` features (overlapping Prokka genes), and `invertible_segment` features (the DNA between consecutive IR arms).
-
-`07_shufflon_windows/shufflon_like/plots/` and `inverton_like/plots/` contain PNG and SVG gene-organisation figures for each window. Each figure has three visual tracks: inverted repeats (each pair in a distinct colour) as directional arrows above the annotation line, CDS and recombinase as directional arrows on the main line, and invertible segments as undirectional boxes below. Features are identified by colour via a shared legend rather than inline labels.
-
-`07_shufflon_windows/<sample_id>_ir_cds_ko.tsv` (present when `--ko-profiles-dir` is set) lists every CDS that overlaps at least one inverted repeat arm within a shufflon-like or inverton-like window. Columns: `sample_id`, `window_id`, `contig`, `locus_tag`, `cds_start`, `cds_end`, `strand`, `product` (Prokka annotation), `ko_accession` (KO ID from KOfamscan, empty when no assignment passes threshold), and `category` (`shufflon_like` or `inverton_like`). KOfamscan is run only on the extracted IR-overlapping proteins, not the full proteome.
+Window GFFs: `inverted_repeat` features are named `inverted_repeat_NN_FOR` / `_REV`; FOR and REV are the left and right arm of one pairwise alignment, not the orientation of a site. `recognition_site` features carry the site orientation in the strand column. `invertible_segment` features run from the start of one site to the end of the next.
 
 
 ## HMM profiles
 
-The bundled profiles (41 total) come from Pfam, PANTHER, TIGRFAM, Gene3D, PIRSF, and other databases, selected for their association with shufflon-specific recombinases (Rci family), site-specific DNA invertases, and related mobile genetic element components. These recombinases catalyse the inversions at sfx recognition sites that define shufflon activity.
+The 33 bundled profiles come from Pfam, NCBIfam/TIGRFAM, PANTHER, Gene3D, SUPERFAMILY and PIRSF and model tyrosine recombinases (phage-integrase fold, XerC/XerD, tyrosine-type DNA invertases, Flp) and serine recombinases (resolvase/invertase domain and its accessory domains, CcrB/CcrC), plus PF01548 (an IS110-family transposase domain) and PTHR36172 (which matched an IS200/IS605-family transposase in *E. coli* K-12).
 
-A protein counts as a hit if it scores at or above `--bitscore` against any profile. Proteins matching multiple profiles are deduplicated at the flanking extraction step so each genomic locus is scanned for IRs exactly once.
+A protein is a hit if it scores at or above `--bitscore` against any profile. One threshold is applied to all profiles rather than each model's gathering cut-off, so the profile names attached to a hit are family-level matches, not identifications: Rci of R64 and TP114 is reported under `PF00589`, `SSF56349`, `G3DSA_1.10.443.10`, `PTHR30349`, `NF040815` and `TIGR02224`, and Prokka labels it "Tyrosine recombinase XerC".
 
 
 ## Inverted repeat filtering
 
-einverted is run at two sensitivity thresholds (51 and 75) with different scoring matrices. Results from both runs are merged using coordinate-based deduplication: a threshold-51 pair is discarded only if a threshold-75 pair exists with all four arm coordinates within 3 bp (i.e. the same detection at different sensitivity). Distinct pairs that happen to share a dense genomic region are preserved. This matters for shufflons, which can pack multiple sfx recognition sites into a few kilobases. A hardcoded minimum of 30 bp between the two arms filters out trivially close pairs.
+`einverted` is run with `-maxrepeat 750 -gap 100` at threshold 51 (match 5, mismatch −9) and threshold 75 (match 5, mismatch −15), on both orientations of each flanking region. Hits from the four runs are pooled; two hits are the same detection when all four arm coordinates agree within 3 bp. Pairs whose arms are less than 30 bp apart are discarded.
 
-After detection, three configurable filters are applied:
+`--min-ir-arm-length` (default 13) and `--min-ir-identity` (default 85%) apply to every pair. `--max-ir-arm-length` (default 35) limits which pairs are *reported*; pairs with arms up to three times that length are still used to seed clusters and to derive the core, because an arm that spans two abutting recognition sites (2 × site + junction) carries the core motif. They are not written to `IRs_filtered.tsv` or to any GFF.
 
-`--min-ir-arm-length` (default 13 bp) sets the minimum length for both the left and right arms of an IR pair. Shufflon sfx recognition sites are typically 19 bp, but einverted may report shorter partial alignments for genuine sites. The default retains these while filtering noise.
-
-`--max-ir-arm-length` (default 35 bp) sets the maximum arm length. Arms longer than this typically come from transposon or IS-element IRs, or from einverted extending across two abutting sfx sites. The median-based extended pair detection in the motif refinement step handles the latter case more precisely, but this hard ceiling provides an additional filter.
-
-`--min-ir-identity` (default 85.0%) sets the minimum percent identity between the two arms. Within-type sfx pairs are near-perfect reverse complements (≥95%), but cross-type pairs and divergent recognition sites may be lower. The default retains genuine cross-type sfx pairings while filtering most noise.
-
-Both the unfiltered (`IRs_combined_remapped.tsv`) and filtered (`IRs_combined_filtered.tsv`) tables are written to the `04_inverted_repeats/` output directory, so you can always inspect what was removed.
+`IRs_remapped.tsv` holds every pair before filtering and `IRs_filtered.tsv` the reportable pairs.
 
 
-## Shufflon candidate filtering
+## Shufflon call
 
-After the basic arm-length and identity filters, a second stage selects for the dense inverted repeat clusters characteristic of shufflons. IRs on the same contig are clustered by proximity using `--cluster-distance` (default 1000 bp): two IR pairs belong to the same cluster if any of their arms is within this distance. This is deliberately tighter than `--window-size` (used later for window extraction context) to isolate the dense shufflon core from neighbouring transposon or IS-element repeats that happen to share the same genomic region.
+Pair counts are weak evidence: with the default filters, inverted-repeat pairs occur about three times per 10 kb in *E. coli* K-12 DNA and about 2.6 times per 10 kb in the same DNA after dinucleotide shuffling. The call therefore rests on the recognition sites.
 
-Clusters must pass three tests:
+Sites recognised by one recombinase share a conserved core, so a cluster in which no core of at least `--min-core-length` bp is shared by two or more IR pairs is never shufflon-like. When a core is found, the sites are sorted by position and each gap between consecutive sites is classed as a junction (≤20 bp) or a segment (≥100 bp). A cluster is shufflon-like when:
 
-`--min-ir-pairs` (default 3) sets the minimum number of IR pairs. A shufflon with two invertible segments has at least three recognition sites, which produce at least three detected IR pairs.
+1. it has at least `--min-sites` sites (default 3);
+2. every gap is a junction or a segment;
+3. there is at least one junction, the two sites of each junction are in opposite orientation, and all junctions have the same orientation pattern;
+4. there are at least two segments;
+5. an outermost site that borders a segment points into the shufflon (if junctions read `- J +`, the leftmost site is `+` and the rightmost `-`).
 
-`--min-ir-density` (default 1.0 pairs/kb) filters out clusters where the IRs are spread too thinly. Characterised shufflons like R64's pack 7 sfx sites into ~2 kb (3.5 pairs/kb). The default is set conservatively to accommodate shufflons where einverted detects fewer of the pairwise sfx combinations.
+These conditions hold in every inversion state of a shufflon, do not depend on the strand of the input, and tolerate a shufflon cut by a contig end. Arrays of short interspersed repeats (for example dRS3 repeats and DNA-uptake sequences in *Neisseria*) also share a core in both orientations but fail conditions 2, 3 or 5.
 
-At least one IR arm in the cluster must overlap a coding sequence. In characterised shufflons, inverted repeats are found within and flanking the invertible gene segments. Clusters where all repeats fall in intergenic regions are discarded.
+The core is reported in the orientation in which it reads 5'→3' on the forward strand at the leftmost site. For Rci sites this is `GTGCCAATCCGGT`, the first 13 bp of the 19-bp repeat, and the strand agrees with the GenBank annotations of R64 and TP114.
+
+The reported site interval is the invariant core. The functional site is longer (the R64 `sfx` site is 31 bp, of which 19 bp are conserved); only the invariant part can be delimited from one sequence.
 
 
-## Motif-based sfx refinement
+## Interpreting the two categories
 
-einverted detects IR pairs by pairwise alignment, which means it only finds sfx site combinations with sufficient mutual identity. In a shufflon with multiple sfx types (e.g. sfxA, sfxB, sfxC, sfxD'), all types share a conserved core sequence (~13 bp in R64) but differ in their flanking bases. Cross-type pairings like sfxA–sfxD' may fall below einverted's detection threshold (~94.7% identity for 19 bp sites differing at one position).
+**Shufflon-like** windows are positive calls with the specificity described under [Validation](#validation).
 
-The motif refinement step addresses this by extracting a core motif from the IR arms already detected in each cluster, then scanning the surrounding genomic sequence for additional sites matching that core. Extended pairs — einverted artifacts where a single detected arm bridges across two adjacent sfx sites — are identified when both arms exceed 1.4× the cluster's median arm length, removed from the IR table, and their constituent individual sites are recovered by the motif scan instead. Newly discovered sites are stored as unpaired recognition sites with their partner coordinates set to NA.
+**Inverton-like** windows are not. The criterion (one IR pair within 2 kb of a recombinase gene) is met near most recombinase genes by chance: *E. coli* K-12 MG1655 gives 28 inverton-like windows from 19 HMM-hit proteins. The two characterised invertible elements of that genome are outside the search space (the *fim* switch has 9-bp repeats; the e14 P-region is 1.8 kb, beyond `-maxrepeat 750`). Treat inverton-like windows as candidates to be tested with read-level evidence (for example PhaseFinder or PhaVa); they are useful for ranking, with `n_recognition_sites`, `core_motif` and the arm identity in the GFF as guides.
+
+
+## Validation
+
+Tested on `einverted` 6.6.0, HMMER 3.4, Prokka 1.15.6. Ground truth for R64 and TP114 is the curated feature table of the GenBank record (tables in `tests/data/`); for the other plasmids, every occurrence of the Rci spacer-plus-arm 12-mer `GTGCCAATCCGG`.
+
+| Sequence | Sites | Result |
+|---|---|---|
+| R64, AP005147.1 | 7 | 7/7 sites, correct strand and position; 4 segments (B, C, D, A) |
+| TP114, MF521836.2 | 8 | 8/8 sites; 4 segments |
+| Reverse complement and 20-kb rotation of each | 7, 8 | identical calls |
+| R721, AP002527.1 | 6 | 6/6 |
+| ColIb-P9, AB021078.1 | 6 | 6/6 |
+| R621a, AP011954.1 | 7 | 7/7 |
+| pCT, FN868832.1 | 6 | 6/6 |
+| pHNSHP45, KP347127.1 | 4 | 4/4 |
+| *E. coli* K-12 MG1655, *S.* Typhimurium LT2, *P. putida* KT2440, *B. fragilis* NCTC 9343, *N. meningitidis* MC58 (chromosomes) | – | no shufflon-like window |
+
+No recognition site outside the truth set was reported for any plasmid.
+
+To repeat the acceptance test:
+
+```bash
+shufflonfinder --input-fasta MF521836.2.fasta --outdir out/
+python tests/validate_reference.py out/MF521836.2 tests/data/TP114_MF521836.2_sites.tsv
+```
+
+The seven shufflons used here are all Rci-type shufflons of IncI1, IncI2, IncIγ and IncK plasmids. The method does not use the Rci site sequence, but it has not been tested on other multiple-inversion systems.
+
+
+## Limitations
+
+- **Linear input.** Sequences are not treated as circular. A shufflon split by the start of a plasmid sequence is found only in part (if at all), and a recombinase gene within `--flank-bp` of a contig end has a shorter search region.
+- **Segment length.** `einverted -maxrepeat 750` limits the pairs that seed a cluster to arms less than 750 bp apart. Sites farther out are still found once a core is known, as long as consecutive sites are within 1 kb of each other.
+- **Exact core.** A site must contain the core exactly. A degenerate site that differs within the core is not reported.
+- **Two seed pairs.** A cluster needs two IR pairs that both contain the core. A shufflon in which `einverted` reports fewer is missed.
+- **Fragmented assemblies.** Shufflon repeats often break short-read assemblies; a truncated shufflon is called only if the remaining sites still satisfy the conditions above.
+- **Recombinase required.** Only DNA within `--flank-bp` of an HMM-hit protein is searched.
+- **Repeat families.** A repeat family whose copies happen to be arranged like shufflon segments would be called; the `core_motif` column makes such cases easy to recognise.
 
 
 ## Project layout
@@ -304,23 +306,24 @@ The motif refinement step addresses this by extracting a core motif from the IR 
 ```
 shufflonfinder/
 ├── shufflonfinder/              # Python package
-│   ├── __init__.py
-│   ├── cli.py                   # CLI entry point (console_scripts)
+│   ├── cli.py                   # CLI entry point
 │   ├── utils.py                 # Logging, shell commands, path helpers
 │   ├── sample_sheet.py          # Input parsing (FASTA, sample sheet)
-│   ├── step_prokka.py           # Prokka wrapper
+│   ├── step_prokka.py           # Prokka wrapper, contig-name mapping
 │   ├── step_hmmsearch.py        # Multi-profile HMM search
-│   ├── step_flanking.py         # Flanking DNA extraction + deduplication
-│   ├── step_phava.py            # einverted IR detection + motif refinement
-│   ├── step_ir_cds.py           # IR-CDS containment annotation
-│   ├── step_gff.py              # GFF generation, merging, window extraction
-│   ├── step_clinker.py          # Gene-organisation plot generation
+│   ├── step_flanking.py         # Flanking DNA extraction
+│   ├── step_phava.py            # einverted IR detection, core motif, recognition sites
+│   ├── step_gff.py              # GFF generation, merging, window classification
+│   ├── step_clinker.py          # Gene-organisation plots
 │   ├── step_kofamscan.py        # KOfamscan on IR-overlapping CDS
 │   └── hmms/                    # Bundled HMM profiles (.hmm.gz)
-├── pyproject.toml               # Package metadata + console_scripts
-├── environment.yml              # Conda + pip environment
-├── README.md
-└── .gitignore
+├── tests/
+│   ├── test_units.py            # Unit tests (pytest)
+│   ├── validate_reference.py    # Acceptance test against curated sites
+│   └── data/                    # Curated R64 and TP114 recognition sites
+├── pyproject.toml
+├── environment.yml
+└── README.md
 ```
 
 
