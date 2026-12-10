@@ -690,7 +690,16 @@ def _shufflon_evidence(
       5. an outermost site that borders a segment points the same way
          as the junction site on the far side of a junction would,
          i.e. into the shufflon (if junctions read ``- J +``, the
-         leftmost site is ``+`` and the rightmost ``-``).
+         leftmost site is ``+`` and the rightmost ``-``);
+      6. the segments are contiguous: junctions outnumber the places
+         where two segments are separated by a single site.  R64 and
+         R621a have one such single-site boundary (segments D and A
+         share a site) against two junctions; the other five shufflons
+         have none.  Dispersed copies of a repeat that happen to be
+         >= ``min_segment_bp`` apart fail this condition (a 7-kb
+         stretch of N. meningitidis MC58 holds twelve DNA-uptake
+         sequences forming one hairpin pair and nine single-site
+         boundaries).
 
     These conditions are preserved by every inversion between two
     sites, are independent of which strand is given, and tolerate a
@@ -699,7 +708,7 @@ def _shufflon_evidence(
     pHNSHP45) every junction gap is 8 bp and every segment gap is
     >= 314 bp.  Arrays of short interspersed repeats (e.g. Neisseria
     dRS3 or DNA-uptake sequences) also share a core in both
-    orientations but fail conditions 2, 3 or 5.
+    orientations but fail conditions 2, 3, 5 or 6.
 
     A cluster without a shared core is never shufflon-like: sites
     recognised by one recombinase necessarily share sequence.
@@ -723,6 +732,12 @@ def _shufflon_evidence(
 
     if kinds.count("J") < 1 or kinds.count("S") < min_segments:
         return ""                          # conditions 3 (existence) and 4
+
+    single_site_boundaries = sum(
+        1 for a, b in zip(kinds, kinds[1:]) if a == "S" and b == "S"
+    )
+    if kinds.count("J") <= single_site_boundaries:
+        return ""                          # condition 6
 
     palindromic = all(s.strand == "." for s in sites)
     if palindromic:

@@ -367,6 +367,9 @@ def layout_from(pattern):
     ("+ 47 - 8 + 46 - 84 +", ""),                         # short interspersed repeats
     ("+ 500 - 8 + 500 - 8 - 500 -", ""),                  # junction of two same-strand sites
     ("+ 500 - 8 +", ""),                                  # one segment only
+    # twelve dispersed DNA-uptake sequences with one hairpin pair (N. meningitidis MC58)
+    ("+ 8 - 454 + 528 - 1334 + 458 - 1396 + 1071 + 490 - 244 + 637 - 199 +", ""),
+    ("+ 500 - 8 + 500 + 500 + 500 -", ""),                # two single-site boundaries, one junction
 ])
 def test_site_based_classification(pattern, expected):
     assert step_gff._shufflon_evidence([], site_features(layout_from(pattern))) == expected
@@ -374,7 +377,8 @@ def test_site_based_classification(pattern, expected):
 
 def test_classification_is_strand_invariant():
     for pattern in ("+ 548 - 8 + 543 - 8 + 467 - 8 + 516 -", "+ 499 - 8 + 467 - 8 + 316 + 548 -",
-                    "+ 8 - 467 + 8 - 516 +", "+ 4 - 454 + 524 -", "+ 500 - 8 + 500 +"):
+                    "+ 8 - 467 + 8 - 516 +", "+ 4 - 454 + 524 -", "+ 500 - 8 + 500 +",
+                    "+ 8 - 454 + 528 - 1334 + 458 - 1396 + 1071 + 490 - 244 + 637 - 199 +"):
         layout = layout_from(pattern)
         total = layout[-1][1]
         flipped = sorted((total - e, total - s, "+" if st == "-" else "-") for s, e, st in layout)

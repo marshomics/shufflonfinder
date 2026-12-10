@@ -238,7 +238,7 @@ A protein is a hit if it scores at or above `--bitscore` against any profile. On
 
 ## Shufflon call
 
-Pair counts are weak evidence: with the default filters, inverted-repeat pairs occur about three times per 10 kb in *E. coli* K-12 DNA and about 2.6 times per 10 kb in the same DNA after dinucleotide shuffling. The call therefore rests on the recognition sites.
+Pair counts are weak evidence: with the default filters, inverted-repeat pairs occur about 4.0 times per 10 kb in *E. coli* K-12 DNA and about 2.9 times per 10 kb in the same DNA after dinucleotide shuffling (150 random 10-kb segments). The call therefore rests on the recognition sites.
 
 Sites recognised by one recombinase share a conserved core, so a cluster in which no core of at least `--min-core-length` bp is shared by two or more IR pairs is never shufflon-like. When a core is found, the sites are sorted by position and each gap between consecutive sites is classed as a junction (≤20 bp) or a segment (≥100 bp). A cluster is shufflon-like when:
 
@@ -246,9 +246,10 @@ Sites recognised by one recombinase share a conserved core, so a cluster in whic
 2. every gap is a junction or a segment;
 3. there is at least one junction, the two sites of each junction are in opposite orientation, and all junctions have the same orientation pattern;
 4. there are at least two segments;
-5. an outermost site that borders a segment points into the shufflon (if junctions read `- J +`, the leftmost site is `+` and the rightmost `-`).
+5. an outermost site that borders a segment points into the shufflon (if junctions read `- J +`, the leftmost site is `+` and the rightmost `-`);
+6. the segments are contiguous: junctions outnumber the places where two segments are separated by a single site (R64 and R621a have one such place and two junctions; the other shufflons tested have none).
 
-These conditions hold in every inversion state of a shufflon, do not depend on the strand of the input, and tolerate a shufflon cut by a contig end. Arrays of short interspersed repeats (for example dRS3 repeats and DNA-uptake sequences in *Neisseria*) also share a core in both orientations but fail conditions 2, 3 or 5.
+Conditions 1–5 hold in every inversion state of a shufflon; none of the conditions depends on the strand of the input, and they tolerate a shufflon cut by a contig end. Interspersed repeats (for example dRS3 repeats and DNA-uptake sequences in *Neisseria*) also share a core in both orientations but fail conditions 2, 3, 5 or 6.
 
 The core is reported in the orientation in which it reads 5'→3' on the forward strand at the leftmost site. For Rci sites this is `GTGCCAATCCGGT`, the first 13 bp of the 19-bp repeat, and the strand agrees with the GenBank annotations of R64 and TP114.
 
