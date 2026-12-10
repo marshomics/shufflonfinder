@@ -1,16 +1,26 @@
-"""Step 4: Detect inverted repeats via EMBOSS einverted on flanking regions.
+"""Steps 4-5: inverted repeats (EMBOSS einverted) and recognition sites.
 
-Runs einverted at two sensitivity thresholds (51 and 75), merges the
-results with coordinate-based deduplication (preserving distinct pairs in
-dense clusters), extracts arm sequences, computes percent identity, and
-applies shufflon-specific filters: minimum cluster density and at least
-one IR arm overlapping a CDS.
+Runs einverted at two sensitivity thresholds (51 and 75) on the flanking
+regions, merges the results with coordinate-based deduplication
+(preserving distinct pairs in dense clusters), extracts arm sequences and
+computes percent identity.  Dense clusters of IR pairs are then examined
+for a conserved core motif shared by the arms of several pairs; every
+occurrence of that core in the cluster region is reported as a
+strand-aware recognition site.
+
+Coordinate convention used throughout this module (and in every IR / site
+table written by the pipeline): 0-based start, exclusive end (Python
+slice semantics).  Conversion to 1-based inclusive GFF coordinates
+happens only when GFF files are written (see ``step_gff``).
 """
 
 import logging
 import os
+import re
+import statistics
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import pandas as pd
 
@@ -115,15 +125,22 @@ def run_einverted_dual(
 # Parsing einverted output
 # ---------------------------------------------------------------------------
 
+_EINVERTED_HEADER_RE = re.compile(r"^(?P<chrom>.+?): Score\s+-?\d+: ")
+
+
 def _parse_einverted_outfile(path: str) -> list[tuple[str, int, int, int, int]]:
     """Parse an einverted .outfile into coordinate tuples.
 
-    einverted output is grouped in 5-line blocks:
-        line 0: blank / separator
-        line 1: "<contig>: <info>"
-        line 2: "<left_start>  <seq>  <left_stop>"
-        line 3: alignment characters
-        line 4: "<right_stop>  <seq>  <right_start>"
+    Each hit is reported as a header line followed by three alignment
+    lines::
+
+        <seqid>: Score 95: 19/19 (100%) matches, 0 gaps
+              10 gtgccaatccggtacctgg 28
+                 |||||||||||||||||||
+             560 cacggttaggccatggacc 542
+
+    The parser is anchored on the header line rather than on a fixed
+    block size, so blank lines between records do not matter.
 
     Returns list of (chrom, left_start, left_stop, right_start, right_stop)
     using half-open intervals: 0-based start, exclusive end.  (The end
@@ -133,24 +150,37 @@ def _parse_einverted_outfile(path: str) -> list[tuple[str, int, int, int, int]]:
     if not os.path.isfile(path):
         return []
 
-    irs = []
     with open(path) as fh:
-        lines = []
-        for line in fh:
-            lines.append(line)
-            if len(lines) >= 5:
-                chrom = lines[1].split(":")[0].strip()
-                left_parts = lines[2].split()
-                right_parts = lines[4].split()
+        lines = [ln.rstrip("\n") for ln in fh]
 
-                left_start = int(left_parts[0]) - 1   # to 0-based
-                left_stop = int(left_parts[-1])
-
-                right_start = int(right_parts[-1]) - 1  # to 0-based
-                right_stop = int(right_parts[0])
-
-                irs.append((chrom, left_start, left_stop, right_start, right_stop))
-                lines = []
+    irs = []
+    i = 0
+    while i < len(lines):
+        m = _EINVERTED_HEADER_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        if i + 3 >= len(lines):
+            raise ValueError(f"Truncated einverted record at line {i + 1} of {path}")
+        chrom = m.group("chrom").strip()
+        left_parts = lines[i + 1].split()
+        right_parts = lines[i + 3].split()
+        try:
+            left_start = int(left_parts[0]) - 1    # to 0-based
+            left_stop = int(left_parts[-1])
+            right_start = int(right_parts[-1]) - 1  # to 0-based
+            right_stop = int(right_parts[0])
+        except (ValueError, IndexError) as exc:
+            raise ValueError(
+                f"Cannot parse einverted record at line {i + 1} of {path}"
+            ) from exc
+        if not (left_start < left_stop <= right_start < right_stop):
+            raise ValueError(
+                f"Unexpected einverted coordinates at line {i + 1} of {path}: "
+                f"{left_start + 1}-{left_stop} / {right_start + 1}-{right_stop}"
+            )
+        irs.append((chrom, left_start, left_stop, right_start, right_stop))
+        i += 4
 
     return irs
 
@@ -439,8 +469,9 @@ def filter_ir_table(
     before = len(ir_df)
 
     if min_arm_length > 0:
-        left_len = (ir_df["LeftIRStop"] - ir_df["LeftIRStart"]).abs() + 1
-        right_len = (ir_df["RightIRStop"] - ir_df["RightIRStart"]).abs() + 1
+        # Half-open coordinates: length == stop - start
+        left_len = ir_df["LeftIRStop"] - ir_df["LeftIRStart"]
+        right_len = ir_df["RightIRStop"] - ir_df["RightIRStart"]
         mask = (left_len >= min_arm_length) & (right_len >= min_arm_length)
         ir_df = ir_df.loc[mask].copy()
         logger.info(
@@ -450,8 +481,8 @@ def filter_ir_table(
 
     if max_arm_length > 0 and not ir_df.empty:
         before_max = len(ir_df)
-        left_len = (ir_df["LeftIRStop"] - ir_df["LeftIRStart"]).abs() + 1
-        right_len = (ir_df["RightIRStop"] - ir_df["RightIRStart"]).abs() + 1
+        left_len = ir_df["LeftIRStop"] - ir_df["LeftIRStart"]
+        right_len = ir_df["RightIRStop"] - ir_df["RightIRStart"]
         mask = (left_len <= max_arm_length) & (right_len <= max_arm_length)
         ir_df = ir_df.loc[mask].copy()
         logger.info(
@@ -531,6 +562,9 @@ def filter_irs_in_hmm_hits(
         ls, le = int(row["LeftIRStart"]), int(row["LeftIRStop"])
         rs, re = int(row["RightIRStart"]), int(row["RightIRStop"])
         for cds_s, cds_e in cds_list:
+            # CDS coordinates are 1-based inclusive (GFF); IR coordinates
+            # are 0-based half-open.  Convert the CDS start to 0-based.
+            cds_s = cds_s - 1
             left_inside = (ls >= cds_s and le <= cds_e)
             right_inside = (rs >= cds_s and re <= cds_e)
             if left_inside or right_inside:
@@ -776,7 +810,7 @@ def filter_shufflon_candidates(
     ir_df: pd.DataFrame,
     samples: list[Sample],
     cluster_distance: int = 1000,
-    min_ir_pairs: int = 3,
+    min_ir_pairs: int = 2,
     min_ir_density: float = 1.0,
     window_size: int = 3000,
 ) -> pd.DataFrame:
@@ -796,9 +830,15 @@ def filter_shufflon_candidates(
 
     Note: CDS overlap is intentionally NOT required.  Shufflon cassettes
     contain partial genes (truncated C-terminal segments) that Prodigal
-    cannot predict, so a CDS overlap test would reject genuine shufflons.
-    The pipeline's own ORF finder (step_gff) discovers these partial
-    CDS after the cluster has been accepted.
+    often does not predict, so a CDS overlap test would reject genuine
+    shufflons.
+
+    Passing this filter only makes a cluster a *candidate*.  IR pairs
+    meeting the default arm-length / identity filters occur by chance
+    at a rate of roughly 3 per 10 kb in bacterial DNA, so pair count and
+    density alone are weak evidence; the decisive evidence is a
+    conserved core shared between pairs (see ``refine_sfx_sites``) and
+    the site organisation tested in ``step_gff``.
 
     Args:
         ir_df: Remapped IR DataFrame (genome-absolute coordinates).
@@ -875,373 +915,322 @@ def filter_shufflon_candidates(
 
 
 # ---------------------------------------------------------------------------
-# Motif-based refinement: detect sfx recognition sites missed by einverted
+# Motif-based refinement: recognition sites from a conserved core
 # ---------------------------------------------------------------------------
+
+SITE_COLUMNS = [
+    "sample_id", "IR_Chr", "cluster_id",
+    "SiteStart", "SiteStop", "Strand", "SiteSequence",
+    "core_motif", "n_supporting_pairs", "in_einverted_arm",
+]
+
+_COMPLEMENT = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
+
 
 def _reverse_complement(seq: str) -> str:
     """Return the reverse complement of a DNA sequence."""
-    complement = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
-    return seq[::-1].translate(complement)
+    return seq[::-1].translate(_COMPLEMENT)
 
 
-def _derive_core_motif(arm_sequences: list[str], min_core: int = 8) -> str:
-    """Derive the longest shared core substring from a set of sfx arm sequences.
+def _canonical(kmer: str) -> str:
+    """Strand-independent representation of a k-mer."""
+    rc = _reverse_complement(kmer)
+    return kmer if kmer <= rc else rc
 
-    All sfx-type recognition sites in a shufflon share a conserved core
-    (e.g., ``GCCAATCCGG`` in R64).  This function finds that core by
-    identifying the longest substring common to all input arm sequences.
 
-    Only forward-orientation arms should be passed in (the function
-    reverse-complements R-arms internally if needed).
+def _derive_core_motif(
+    arm_pairs: list[tuple[str, str]],
+    min_core: int = 10,
+    min_support: int = 2,
+) -> tuple[str, int]:
+    """Derive the conserved core shared by the arms of several IR pairs.
+
+    All recognition sites of one site-specific recombinase share a
+    conserved core (``GTGCCAATCCGGT`` for the Rci sfx sites of R64 and
+    TP114).  einverted reports each site only as part of a pairwise
+    alignment, so the arms are extended, truncated or shifted relative
+    to the site itself, and the left arm of a pair can lie on either
+    strand of the site.  The core is therefore searched for in a
+    strand-independent way:
+
+    1. For every pair, collect the k-mers present in *both* arms (the
+       right arm is reverse-complemented first) and reduce each to its
+       canonical (strand-independent) form.
+    2. At ``k = min_core`` find the highest number of pairs supporting
+       any k-mer.  This support must be at least ``min_support``.
+    3. Extend k while a k-mer with that same support still exists; the
+       longest such k-mer is the core.
+
+    Maximising support before length keeps the core general (a longer
+    k-mer shared by only some pairs would miss the other sites) and
+    tolerates unrelated IR pairs that happen to fall in the cluster.
 
     Args:
-        arm_sequences: List of arm DNA sequences (all same orientation).
-        min_core: Minimum core length to accept.
+        arm_pairs: ``(left_arm, right_arm)`` sequences as read on the
+            forward strand.
+        min_core: Minimum core length.
+        min_support: Minimum number of pairs that must contain the core
+            in both arms.
 
     Returns:
-        The longest common substring, or "" if none ≥ min_core.
+        ``(core, support)``; ``("", 0)`` when no core qualifies.  The
+        core is returned in canonical orientation (the caller decides
+        the reported orientation).
     """
-    if not arm_sequences:
-        return ""
+    norm = []
+    for left, right in arm_pairs:
+        a = str(left).upper()
+        b = _reverse_complement(str(right)).upper()
+        if a and b:
+            norm.append((a, b))
+    if len(norm) < min_support:
+        return "", 0
 
-    # Use the shortest sequence as reference
-    ref = min(arm_sequences, key=len)
-    best = ""
+    max_len = max(min(len(a), len(b)) for a, b in norm)
+    if max_len < min_core:
+        return "", 0
 
-    for length in range(len(ref), min_core - 1, -1):
-        for start in range(len(ref) - length + 1):
-            candidate = ref[start:start + length].upper()
-            if all(candidate in s.upper() for s in arm_sequences):
-                return candidate
+    def support_table(k: int) -> Counter:
+        counts: Counter = Counter()
+        for a, b in norm:
+            if min(len(a), len(b)) < k:
+                continue
+            kmers_b = {b[i:i + k] for i in range(len(b) - k + 1)}
+            shared = {a[i:i + k] for i in range(len(a) - k + 1)} & kmers_b
+            counts.update({
+                _canonical(x) for x in shared
+                if set(x) <= set("ACGT") and len(set(x)) >= 3
+            })
+        return counts
 
-    return best
+    table = support_table(min_core)
+    if not table:
+        return "", 0
+    top = max(table.values())
+    if top < min_support:
+        return "", 0
+
+    core = sorted(x for x, v in table.items() if v == top)[0]
+    for k in range(min_core + 1, max_len + 1):
+        table = support_table(k)
+        candidates = sorted(x for x, v in table.items() if v == top)
+        if not candidates:
+            break
+        core = candidates[0]
+    return core, top
+
+
+def _find_core_occurrences(
+    seq: str,
+    core: str,
+    region_start: int,
+    region_end: int,
+) -> list[tuple[int, int, str]]:
+    """Find every exact occurrence of ``core`` (both strands) in a region.
+
+    Returns a list of ``(start, end, strand)`` sorted by start, in
+    0-based half-open coordinates of ``seq``.  Occurrences of a
+    palindromic core get strand ``"."``.  Overlapping occurrences on the
+    same strand are collapsed to the first one.
+    """
+    region = seq[region_start:region_end].upper()
+    core = core.upper()
+    rc = _reverse_complement(core)
+    palindromic = rc == core
+
+    hits = []
+    for motif, strand in ((core, "." if palindromic else "+"), (rc, "-")):
+        last_end = -1
+        pos = region.find(motif)
+        while pos != -1:
+            if pos >= last_end:
+                hits.append((region_start + pos, region_start + pos + len(motif), strand))
+                last_end = pos + len(motif)
+            pos = region.find(motif, pos + 1)
+        if palindromic:
+            break
+    return sorted(hits)
+
+
+def _extended_pair_indices(cluster: pd.DataFrame, ratio: float = 1.4) -> set:
+    """Identify IR pairs whose arms bridge two adjacent recognition sites.
+
+    einverted sometimes aligns a stretch covering two abutting sites as
+    one long arm.  A pair is flagged when BOTH arms exceed ``ratio`` x
+    the median arm length of the cluster.  At least three pairs are
+    needed for the median to be meaningful.
+    """
+    if len(cluster) < 3:
+        return set()
+    lens = []
+    for _, row in cluster.iterrows():
+        lens.append(int(row["LeftIRStop"]) - int(row["LeftIRStart"]))
+        lens.append(int(row["RightIRStop"]) - int(row["RightIRStart"]))
+    median_arm = statistics.median(lens) if lens else 0
+    if median_arm <= 0:
+        return set()
+    extended = set()
+    for idx, row in cluster.iterrows():
+        l_len = int(row["LeftIRStop"]) - int(row["LeftIRStart"])
+        r_len = int(row["RightIRStop"]) - int(row["RightIRStart"])
+        if l_len > median_arm * ratio and r_len > median_arm * ratio:
+            extended.add(idx)
+    return extended
 
 
 def refine_sfx_sites(
     ir_df: pd.DataFrame,
-    sequences: dict[str, str],
+    sequences: dict[str, dict[str, str]],
     search_margin: int = 500,
-) -> pd.DataFrame:
-    """Detect sfx recognition sites missed by einverted within shufflon clusters.
+    min_core: int = 10,
+    min_support: int = 2,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Call recognition sites in each candidate cluster from a conserved core.
 
-    einverted finds IR pairs — sequences that are reverse complements of
-    each other.  In shufflons, the recognition sites (sfx sites) all share
-    a conserved core motif, but cross-type pairings may have too many
-    mismatches for einverted to detect.  This function:
+    einverted finds *pairs* of sequences that are reverse complements of
+    each other.  The recognition sites of a shufflon are not naturally a
+    set of pairs: every site shares a conserved core with every other
+    site, but pairwise alignments (i) extend into flanking sequence that
+    happens to match, (ii) stop early where the variable part of two
+    sites differs, (iii) bridge two abutting sites, and (iv) miss sites
+    whose best partner was already used.  This function therefore:
 
-    1. Derives a consensus core motif from the arms already detected.
-    2. Searches the cluster region for all occurrences of the core
-       (forward and reverse strand).
-    3. Adds any site not already covered by a detected arm as a new
-       IR row, paired with its best-matching existing arm.
+    1. Derives the conserved core from the arms of the IR pairs in each
+       cluster (see ``_derive_core_motif``).
+    2. Reports every exact occurrence of the core within the cluster
+       span +/- ``search_margin`` as one recognition site with a strand.
+       The core is oriented so that it reads 5'->3' on the forward
+       strand at the leftmost site, i.e. the outermost site points into
+       the invertible region (the orientation of the 19-bp repeats in
+       the R64 and TP114 annotations).
+    3. Removes "extended" IR pairs (einverted artefacts whose arms
+       bridge two neighbouring sites) from the IR table.
+
+    The reported site interval is the conserved core itself.  The full
+    functional site is longer (the R64 sfx site is 31 bp: a 7-bp spacer
+    flanked by 12-bp arms, of which the 19 bp starting at the core are
+    conserved), but only the invariant core can be delimited from
+    sequence alone.
 
     Args:
         ir_df: Shufflon candidate IR DataFrame (with ``cluster_id``).
-        sequences: Dict of contig_id -> full genome sequence.
-        search_margin: Extra bp to search beyond the cluster span on
+        sequences: ``{sample_id: {contig_id: sequence}}``.  Keyed by
+            sample first because contig names are not unique across
+            samples.
+        search_margin: Extra bp searched beyond the cluster span on
             each side.
+        min_core: Minimum core length (bp).  An exact 10-mer is
+            expected by chance about once per 500 kb per strand.
+        min_support: Minimum number of IR pairs that must contain the
+            core in both arms.
 
     Returns:
-        Augmented DataFrame with additional IR rows for newly detected
-        sites.
+        ``(ir_df, sites_df)``: the IR table without extended pairs, and
+        a table of recognition sites (columns ``SITE_COLUMNS``; 0-based
+        half-open coordinates).
     """
+    empty_sites = pd.DataFrame(columns=SITE_COLUMNS)
     if ir_df.empty or "cluster_id" not in ir_df.columns:
-        return ir_df
+        return ir_df, empty_sites
 
-    new_rows = []
+    site_rows = []
+    all_extended: set = set()
 
-    for cluster_id, cluster in ir_df.groupby("cluster_id"):
+    for cluster_id, cluster in ir_df.groupby("cluster_id", sort=False):
+        sample_id = cluster["sample_id"].iloc[0]
         contig = cluster["IR_Chr"].iloc[0]
-        seq = sequences.get(contig, "")
+        seq = sequences.get(sample_id, {}).get(contig, "")
         if not seq:
-            continue
-
-        # Collect all arm sequences, normalised to forward orientation
-        # Forward arms: LeftIRSequence; Reverse arms: RC of RightIRSequence
-        fwd_arms = []
-        for _, row in cluster.iterrows():
-            fwd_arms.append(str(row["LeftIRSequence"]).upper())
-            fwd_arms.append(_reverse_complement(str(row["RightIRSequence"])).upper())
-
-        core = _derive_core_motif(fwd_arms)
-        if not core or len(core) < 8:
-            logger.debug(
-                "Cluster %s: could not derive core motif (best=%r)",
-                cluster_id, core,
+            logger.warning(
+                "Cluster %s: no sequence for contig '%s' of sample '%s'; "
+                "skipping motif refinement", cluster_id, contig, sample_id,
             )
             continue
 
-        core_rc = _reverse_complement(core)
+        # Consistency check: the arm sequences stored in the IR table
+        # must match the sequence we are about to scan.  A mismatch
+        # means the coordinates and the sequence come from different
+        # sources (e.g. a contig-name collision).
+        first = cluster.iloc[0]
+        expected = str(first["LeftIRSequence"]).upper()
+        observed = seq[int(first["LeftIRStart"]):int(first["LeftIRStop"])].upper()
+        if expected != observed:
+            raise ValueError(
+                f"Cluster {cluster_id}: IR arm sequence does not match contig "
+                f"'{contig}' of sample '{sample_id}' at {int(first['LeftIRStart']) + 1}-"
+                f"{int(first['LeftIRStop'])}. Coordinates and sequence are out of sync."
+            )
 
-        # Determine search region
-        all_coords = []
-        for _, row in cluster.iterrows():
-            all_coords.extend([
-                int(row["LeftIRStart"]), int(row["LeftIRStop"]),
-                int(row["RightIRStart"]), int(row["RightIRStop"]),
-            ])
-        region_start = max(0, min(all_coords) - search_margin)
-        region_end = min(len(seq), max(all_coords) + search_margin)
-        region_seq = seq[region_start:region_end].upper()
-
-        # Identify "extended" IR pairs whose arms bridge inner boundaries
-        # (spanning from one sfx site into an adjacent one).  These are
-        # einverted artifacts from matching long stretches that include
-        # parts of two neighbouring sites.  Detection: any pair whose
-        # BOTH arms exceed 1.5× the median arm length is likely extended.
-        # We require 3+ pairs to have a meaningful median.
-        import statistics
-        all_arm_lens = []
-        for _, row in cluster.iterrows():
-            all_arm_lens.append(int(row["LeftIRStop"]) - int(row["LeftIRStart"]))
-            all_arm_lens.append(int(row["RightIRStop"]) - int(row["RightIRStart"]))
-        median_arm = statistics.median(all_arm_lens) if all_arm_lens else 0
-
-        extended_indices = set()
-        if len(cluster) >= 3 and median_arm > 0:
-            for idx, row in cluster.iterrows():
-                l_len = int(row["LeftIRStop"]) - int(row["LeftIRStart"])
-                r_len = int(row["RightIRStop"]) - int(row["RightIRStart"])
-                if l_len > median_arm * 1.4 and r_len > median_arm * 1.4:
-                    extended_indices.add(idx)
-
-        if extended_indices:
+        extended = _extended_pair_indices(cluster)
+        if extended:
             logger.info(
-                "Cluster %s: removing %d extended IR pair(s) that bridge "
-                "inner boundaries (arm ratio > 1.4× median %dbp)",
-                cluster_id, len(extended_indices), median_arm,
+                "Cluster %s: %d extended IR pair(s) bridging adjacent sites "
+                "will be removed", cluster_id, len(extended),
             )
+            all_extended |= extended
 
-        # Build existing_spans from non-extended pairs only.
-        # This allows the motif search to find individual sites within
-        # regions previously covered by extended arms.
-        existing_spans = set()
-        for idx, row in cluster.iterrows():
-            if idx in extended_indices:
-                continue
-            existing_spans.add((int(row["LeftIRStart"]), int(row["LeftIRStop"])))
-            existing_spans.add((int(row["RightIRStart"]), int(row["RightIRStop"])))
+        arm_pairs = [
+            (str(row["LeftIRSequence"]), str(row["RightIRSequence"]))
+            for _, row in cluster.iterrows()
+        ]
+        core, support = _derive_core_motif(
+            arm_pairs, min_core=min_core, min_support=min_support,
+        )
+        if not core:
+            logger.debug("Cluster %s: no shared core motif >= %d bp", cluster_id, min_core)
+            continue
 
-        def _overlaps_existing(start: int, end: int, tolerance: int = 5) -> bool:
-            for es, ee in existing_spans:
-                if abs(start - es) <= tolerance and abs(end - ee) <= tolerance:
-                    return True
-                # Check if the new site is contained within an existing arm
-                if start >= es - tolerance and end <= ee + tolerance:
-                    return True
-                # Check reciprocal overlap: if >50% of either span overlaps
-                overlap_start = max(start, es)
-                overlap_end = min(end, ee)
-                if overlap_end > overlap_start:
-                    overlap_len = overlap_end - overlap_start
-                    new_len = max(1, end - start)
-                    exist_len = max(1, ee - es)
-                    if overlap_len / new_len > 0.5 or overlap_len / exist_len > 0.5:
-                        return True
-            return False
-
-        # Compute typical individual sfx site length from detected arms.
-        # einverted arms may span two abutting sites, so use the MINIMUM
-        # arm length from NON-EXTENDED arms as the best estimate for
-        # single-site width.
-        arm_lengths = []
-        for idx, row in cluster.iterrows():
-            if idx in extended_indices:
-                continue
-            arm_lengths.append(int(row["LeftIRStop"]) - int(row["LeftIRStart"]))
-            arm_lengths.append(int(row["RightIRStop"]) - int(row["RightIRStart"]))
-        if not arm_lengths:
-            # All pairs are extended; fall back to core length + 6
-            # (typical sfx site is core + 6bp extension)
-            logger.debug(
-                "Cluster %s: all %d pairs are extended, using fallback site_len=%d",
-                cluster_id, len(cluster), len(core) + 6,
-            )
-            arm_lengths = [len(core) + 6]
-        site_len = max(min(arm_lengths), len(core))
-
-        # Collect existing R-arm RCs and F-arm sequences for partner matching.
-        # This lets us determine the correct offset of the core within a site
-        # by trying multiple extensions and picking the one with best identity.
-        r_arm_rcs = []  # (rc_seq, row) for each existing pair
-        f_arm_seqs = []
+        coords = []
+        arm_spans = []
         for _, row in cluster.iterrows():
-            r_arm_rcs.append((_reverse_complement(str(row["RightIRSequence"])), row))
-            f_arm_seqs.append((str(row["LeftIRSequence"]), row))
+            ls, le = int(row["LeftIRStart"]), int(row["LeftIRStop"])
+            rs, re_ = int(row["RightIRStart"]), int(row["RightIRStop"])
+            coords.extend([ls, le, rs, re_])
+            arm_spans.extend([(ls, le), (rs, re_)])
+        region_start = max(0, min(coords) - search_margin)
+        region_end = min(len(seq), max(coords) + search_margin)
 
-        def _best_site_boundaries(
-            core_genome_pos: int, strand: str,
-        ) -> tuple[int, int, str, float] | None:
-            """Try multiple offsets of the core within a site-length window.
-
-            Returns (site_start, site_end, site_seq, best_identity) or None.
-            """
-            best = None
-            min_window = int(site_len * 0.8)  # allow 20% tolerance at edges
-            # The core can appear at any offset 0..site_len-len(core)
-            for offset in range(max(1, site_len - len(core) + 1)):
-                s = core_genome_pos - offset
-                e = s + site_len
-                s = max(0, s)
-                e = min(len(seq), e)
-                if e - s < min_window:
-                    continue  # clipped too short near sequence boundary
-                if _overlaps_existing(s, e):
-                    continue
-                candidate = seq[s:e]
-
-                # Compare against partner arms
-                if strand == "+":
-                    targets = [rc for rc, _ in r_arm_rcs]
-                else:
-                    targets = [_reverse_complement(fseq) for fseq, _ in f_arm_seqs]
-
-                for target in targets:
-                    minlen = min(len(candidate), len(target))
-                    if minlen == 0:
-                        continue
-                    matches = sum(
-                        1 for i in range(minlen)
-                        if candidate[i].upper() == target[i].upper()
-                    )
-                    identity = (matches / minlen) * 100.0
-                    if best is None or identity > best[3]:
-                        best = (s, e, candidate, identity)
-
-            return best
-
-        # Search for core motif occurrences (forward strand)
-        found_sites = []  # (genome_start, genome_end, strand, site_seq)
-        pos = 0
-        while True:
-            idx = region_seq.find(core, pos)
-            if idx == -1:
-                break
-            genome_pos = region_start + idx
-            result = _best_site_boundaries(genome_pos, "+")
-            if result is not None and result[3] >= 70.0:
-                found_sites.append((result[0], result[1], "+", result[2]))
-            pos = idx + 1
-
-        # Search reverse strand
-        pos = 0
-        while True:
-            idx = region_seq.find(core_rc, pos)
-            if idx == -1:
-                break
-            genome_pos = region_start + idx
-            result = _best_site_boundaries(genome_pos, "-")
-            if result is not None and result[3] >= 70.0:
-                found_sites.append((result[0], result[1], "-", result[2]))
-            pos = idx + 1
-
-        if not found_sites:
+        hits = _find_core_occurrences(seq, core, region_start, region_end)
+        if not hits:
             continue
 
-        # For each new site, compute identity against existing arms to
-        # confirm it is a genuine sfx recognition site.  The site is stored
-        # as an *unpaired* recognition site (not duplicating an existing
-        # arm) because cross-type sfx pairings do not map 1:1 onto a
-        # single partner arm.
-        template_row = cluster.iloc[0].copy()
+        # Orient the core so that the leftmost site is on the + strand.
+        if hits[0][2] == "-":
+            core = _reverse_complement(core)
+            hits = [(s, e, "+" if st == "-" else "-") for s, e, st in hits]
 
-        for site_start, site_end, strand, site_seq in found_sites:
-            best_identity = 0.0
+        for s, e, strand in hits:
+            in_arm = any(s < ae and e > as_ for as_, ae in arm_spans)
+            site_rows.append({
+                "sample_id": sample_id,
+                "IR_Chr": contig,
+                "cluster_id": cluster_id,
+                "SiteStart": s,
+                "SiteStop": e,
+                "Strand": strand,
+                "SiteSequence": seq[s:e].upper(),
+                "core_motif": core,
+                "n_supporting_pairs": support,
+                "in_einverted_arm": in_arm,
+            })
 
-            for _, row in cluster.iterrows():
-                if strand == "+":
-                    partner_seq = str(row["RightIRSequence"])
-                else:
-                    partner_seq = str(row["LeftIRSequence"])
-
-                rc_partner = _reverse_complement(partner_seq)
-                minlen = min(len(site_seq), len(rc_partner))
-                if minlen == 0:
-                    continue
-                matches = sum(
-                    1 for i in range(minlen)
-                    if site_seq[i].upper() == rc_partner[i].upper()
-                )
-                identity = (matches / minlen) * 100.0
-                if identity > best_identity:
-                    best_identity = identity
-
-            if best_identity < 70.0:
-                continue
-
-            # Store as unpaired recognition site.
-            # F-sites go in Left columns, R-sites in Right columns;
-            # the opposite side is left empty.
-            new_row = template_row.copy()
-            if strand == "+":
-                new_row["LeftIRStart"] = site_start
-                new_row["LeftIRStop"] = site_end
-                new_row["LeftIRSequence"] = site_seq
-                new_row["RightIRStart"] = pd.NA
-                new_row["RightIRStop"] = pd.NA
-                new_row["RightIRSequence"] = ""
-                new_row["InvertibleSequence"] = ""
-            else:
-                new_row["LeftIRStart"] = pd.NA
-                new_row["LeftIRStop"] = pd.NA
-                new_row["LeftIRSequence"] = ""
-                new_row["RightIRStart"] = site_start
-                new_row["RightIRStop"] = site_end
-                new_row["RightIRSequence"] = site_seq
-                new_row["InvertibleSequence"] = ""
-
-            new_row["PercentIdentity"] = round(best_identity, 2)
-            new_row["unpaired_site"] = True
-            new_rows.append(new_row)
-
-            logger.info(
-                "Cluster %s: motif refinement found unpaired sfx site at "
-                "%s:%d-%d (%s) with %.1f%% identity to nearest arm",
-                cluster_id, contig, site_start + 1, site_end, strand,
-                best_identity,
-            )
-
-    # Remove extended pairs that bridge inner boundaries.
-    # Re-detect using the same median-ratio logic applied per-cluster above.
-    import statistics
-    all_extended = set()
-    for cluster_id, cluster in ir_df.groupby("cluster_id"):
-        if len(cluster) < 3:
-            continue
-        arm_lens = []
-        for _, row in cluster.iterrows():
-            arm_lens.append(int(row["LeftIRStop"]) - int(row["LeftIRStart"]))
-            arm_lens.append(int(row["RightIRStop"]) - int(row["RightIRStart"]))
-        med_a = statistics.median(arm_lens) if arm_lens else 0
-        if med_a <= 0:
-            continue
-        for idx, row in cluster.iterrows():
-            l_len = int(row["LeftIRStop"]) - int(row["LeftIRStart"])
-            r_len = int(row["RightIRStop"]) - int(row["RightIRStart"])
-            if l_len > med_a * 1.4 and r_len > med_a * 1.4:
-                all_extended.add(idx)
-
-    # Drop extended pairs from the original DataFrame
-    if all_extended:
-        ir_df = ir_df.drop(index=all_extended).reset_index(drop=True)
+        n_new = sum(
+            1 for s, e, _ in hits
+            if not any(s < ae and e > as_ for as_, ae in arm_spans)
+        )
         logger.info(
-            "Motif refinement: removed %d extended IR pair(s)",
-            len(all_extended),
+            "Cluster %s: core %s (%d bp, supported by %d of %d IR pairs); "
+            "%d recognition site(s), %d of them outside any einverted arm",
+            cluster_id, core, len(core), support, len(cluster), len(hits), n_new,
         )
 
-    if not new_rows and not all_extended:
-        logger.info("Motif refinement: no changes")
-        return ir_df
+    if all_extended:
+        ir_df = ir_df.drop(index=list(all_extended)).reset_index(drop=True)
+        logger.info("Motif refinement: removed %d extended IR pair(s)", len(all_extended))
 
-    if new_rows:
-        new_df = pd.DataFrame(new_rows)
-        result = pd.concat([ir_df, new_df], ignore_index=True)
-    else:
-        result = ir_df
-
+    sites_df = pd.DataFrame(site_rows, columns=SITE_COLUMNS) if site_rows else empty_sites
     logger.info(
-        "Motif refinement: %d extended pairs removed, %d sites added "
-        "(%d IR entries total)",
-        len(all_extended), len(new_rows), len(result),
+        "Motif refinement: %d recognition site(s) in %d cluster(s)",
+        len(sites_df), sites_df["cluster_id"].nunique() if len(sites_df) else 0,
     )
-    return result
+    return ir_df, sites_df

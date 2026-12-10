@@ -1,0 +1,12 @@
+# Shufflase (Rci) recognition sites of plasmid TP114, GenBank MF521836.2
+# ("shufflase recognition site" misc_feature annotations).
+# Coordinates are 1-based inclusive.
+site	start	end	strand	sequence_on_own_strand
+site1	25254	25272	+	GTGCCAATCCGGTGTGTGG
+site2	25809	25827	-	GTGCCAATCCGGTGTGTGG
+site3	25836	25854	+	GTGCCAATCCGGTACGTGG
+site4	26386	26404	-	GTGCCAATCCGGTACGTGG
+site5	26413	26431	+	GTGCCAATCCGGTATCTGG
+site6	26887	26905	-	GTGCCAATCCGGTCGGTGG
+site7	26914	26932	+	GTGCCAATCCGGTTCGTGG
+site8	27437	27455	-	GTGCCAATCCGGTACGTGG

@@ -1,0 +1,12 @@
+# Rci recognition sites (conserved 19-bp repeats) of plasmid R64, GenBank AP005147.1.
+# Derived from the 31-bp "sfx" misc_feature annotations: the conserved 19 bp
+# (7-bp spacer + 12-bp right arm) at the segment-proximal end of each feature.
+# Coordinates are 1-based inclusive.
+site	start	end	strand	sequence_on_own_strand
+sfxb107	103208	103226	+	GTGCCAATCCGGTACCTGG
+sfxb106	103714	103732	-	GTGCCAATCCGGTACCTGG
+sfxc105	103741	103759	+	GTGCCAATCCGGTCGGTGG
+sfxb104	104215	104233	-	GTGCCAATCCGGTACCTGG
+sfxd103	104242	104260	+	GTGCCAATCCGGTACTTGG
+sfxa102	104571	104589	+	GTGCCAATCCGGTACGTGG
+sfxa101	105126	105144	-	GTGCCAATCCGGTACGTGG

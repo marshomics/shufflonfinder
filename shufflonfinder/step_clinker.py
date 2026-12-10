@@ -27,6 +27,7 @@ COLOUR_RECOMBINASE = "#E63946"        # red
 COLOUR_INVERTIBLE_SEGMENT = "#F4A261" # sandy orange
 COLOUR_CDS_WITH_IR = "#2A9D8F"       # teal
 COLOUR_OTHER_CDS = "#CCCCCC"         # light grey
+COLOUR_RECOGNITION_SITE = "#000000"  # black
 
 # Distinct palette for IR pairs — each pair gets its own colour.
 # Wraps if there are more pairs than palette entries.
@@ -53,6 +54,7 @@ CATEGORY_COLOURS = {
 LEGEND_LABELS = {
     "recombinase": "Recombinase",
     "inverted_repeat": "Inverted repeat",
+    "recognition_site": "Recognition site (core motif)",
     "invertible_segment": "Invertible segment",
     "cds_with_ir": "CDS containing IR",
     "other_cds": "CDS",
@@ -60,7 +62,7 @@ LEGEND_LABELS = {
 
 # Fixed legend ordering so every plot is consistent
 LEGEND_ORDER = [
-    "recombinase", "inverted_repeat", "invertible_segment",
+    "recombinase", "recognition_site", "inverted_repeat", "invertible_segment",
     "cds_with_ir", "other_cds",
 ]
 
@@ -133,7 +135,10 @@ def _parse_window_gff(gff_path: str):
 
 def _classify_features(features: list[dict]) -> list[dict]:
     """Assign a category to each feature."""
-    ir_spans = [(f["start"], f["end"]) for f in features if f["type"] == "inverted_repeat"]
+    ir_spans = [
+        (f["start"], f["end"]) for f in features
+        if f["type"] in ("inverted_repeat", "recognition_site")
+    ]
     hmm_spans = {(f["start"], f["end"]) for f in features if f["type"] == "hmm_hit"}
 
     classified = []
@@ -147,6 +152,10 @@ def _classify_features(features: list[dict]) -> list[dict]:
 
         elif ftype == "inverted_repeat":
             f["category"] = "inverted_repeat"
+            classified.append(f)
+
+        elif ftype == "recognition_site":
+            f["category"] = "recognition_site"
             classified.append(f)
 
         elif ftype == "invertible_segment":
@@ -272,6 +281,7 @@ def _build_plot(classified: list[dict], seq_length: int, title: str) -> plt.Figu
     No inline labels — colour legend only.
     """
     ir_data = []       # dicts with start/end/strand/colour for manual drawing
+    site_data = []     # recognition sites (core motif), drawn above the IR row
     cds_features = []  # GraphicFeature objects for dna_features_viewer
     seg_features = []
     ir_pair_numbers = set()
@@ -288,6 +298,12 @@ def _build_plot(classified: list[dict], seq_length: int, title: str) -> plt.Figu
                 "start": start, "end": end,
                 "strand": _strand_int(f["strand"]),
                 "colour": _ir_pair_colour(pair_num),
+            })
+        elif cat == "recognition_site":
+            site_data.append({
+                "start": start, "end": end,
+                "strand": _strand_int(f["strand"]),
+                "colour": COLOUR_RECOGNITION_SITE,
             })
         elif cat == "invertible_segment":
             seg_features.append(
@@ -308,6 +324,7 @@ def _build_plot(classified: list[dict], seq_length: int, title: str) -> plt.Figu
             )
 
     has_ir = len(ir_data) > 0
+    has_site = len(site_data) > 0
     has_seg = len(seg_features) > 0
 
     # Subplot layout: CDS (+ IRs drawn on same axes), optionally segments below
@@ -341,6 +358,12 @@ def _build_plot(classified: list[dict], seq_length: int, title: str) -> plt.Figu
         ymin, ymax = ax_cds.get_ylim()
         ax_cds.set_ylim(ymin, max(ymax, 0.85))
 
+    # Recognition sites (core motif) on a second row above the IR arrows
+    if has_site:
+        _draw_ir_arrows(ax_cds, site_data, seq_length, y_center=1.0)
+        ymin, ymax = ax_cds.get_ylim()
+        ax_cds.set_ylim(ymin, max(ymax, 1.3))
+
     # Segment track (below CDS)
     if has_seg:
         ax_seg = axes[1]
@@ -360,6 +383,15 @@ def _build_plot(classified: list[dict], seq_length: int, title: str) -> plt.Figu
                         facecolor=_ir_pair_colour(pair_num),
                         edgecolor="black", linewidth=0.5,
                         label=label,
+                    )
+                )
+        elif cat == "recognition_site":
+            if has_site:
+                handles.append(
+                    mpatches.Patch(
+                        facecolor=COLOUR_RECOGNITION_SITE,
+                        edgecolor="black", linewidth=0.5,
+                        label=LEGEND_LABELS[cat],
                     )
                 )
         else:

@@ -5,6 +5,7 @@ then extracts up to flank_bp of DNA on each side of the CDS for targeted
 inverted repeat scanning.
 """
 
+import gzip
 import logging
 import os
 from collections import defaultdict
@@ -117,7 +118,8 @@ def parse_fasta_file(fasta_path: str) -> dict[str, str]:
     current_id = None
     current_seq = []
 
-    with open(fasta_path) as fh:
+    opener = gzip.open if fasta_path.endswith(".gz") else open
+    with opener(fasta_path, "rt") as fh:
         for line in fh:
             if line.startswith(">"):
                 if current_id:
@@ -293,6 +295,14 @@ def extract_flanking_regions(
             # Wrap sequence at 80 chars
             for i in range(0, len(flank_seq), 80):
                 fh.write(flank_seq[i : i + 80] + "\n")
+
+    if len(regions) < len(deduped):
+        logger.warning(
+            "%d of %d HMM-hit proteins of %s could not be located in the GFF "
+            "(protein IDs in the .faa must equal the CDS 'ID=' attribute in "
+            "the .gff, and contig names must match the FASTA)",
+            len(deduped) - len(regions), len(deduped), sample.sample_id,
+        )
 
     logger.info(
         "Extracted %d flanking regions for %s (±%d bp) -> %s",

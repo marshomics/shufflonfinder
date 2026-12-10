@@ -1,7 +1,9 @@
 """Step 1: Run Prokka gene annotation on raw genome FASTAs."""
 
+import gzip
 import logging
 import os
+import shutil
 
 from .sample_sheet import Sample
 from .utils import ensure_dir, run_cmd
@@ -22,6 +24,14 @@ def run_prokka(sample: Sample, outdir: str, cpus: int = 4) -> Sample:
     """
     ensure_dir(outdir)
 
+    # Prokka cannot read gzip-compressed FASTA; decompress first.
+    input_fna = sample.fna_path
+    if input_fna.endswith(".gz"):
+        input_fna = os.path.join(outdir, f"{sample.sample_id}.input.fna")
+        with gzip.open(sample.fna_path, "rb") as src, open(input_fna, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        logger.info("Decompressed %s -> %s", sample.fna_path, input_fna)
+
     cmd = [
         "prokka",
         "--outdir", outdir,
@@ -29,7 +39,7 @@ def run_prokka(sample: Sample, outdir: str, cpus: int = 4) -> Sample:
         "--cpus", str(cpus),
         "--force",
         "--compliant",
-        sample.fna_path,
+        input_fna,
     ]
     run_cmd(cmd, description=f"Prokka: {sample.sample_id}")
 

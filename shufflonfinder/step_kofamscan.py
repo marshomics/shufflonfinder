@@ -154,7 +154,8 @@ def identify_ir_cds_in_windows(
     rows = []
     for win in windows:
         for cds in win.cds_features:
-            if not _cds_overlaps_any_ir(cds, win.ir_features):
+            repeats = list(win.ir_features) + list(getattr(win, "site_features", []))
+            if not _cds_overlaps_any_ir(cds, repeats):
                 continue
             rows.append({
                 "sample_id": win.sample_id,

@@ -48,6 +48,7 @@ from .step_hmmsearch import (
 from .step_flanking import (
     extract_flanking_regions,
     flanking_regions_to_tsv,
+    parse_fasta_file,
     parse_fasta_from_gff,
 )
 from .step_phava import (
@@ -155,9 +156,22 @@ def parse_args(argv=None):
              "(default: 85.0).",
     )
     p.add_argument(
-        "--min-ir-pairs", type=int, default=3,
-        help="Minimum number of IR pairs per cluster to qualify as a "
-             "shufflon candidate (default: 3).",
+        "--min-ir-pairs", type=int, default=2,
+        help="Minimum number of IR pairs per cluster to seed a shufflon "
+             "candidate. Two pairs sharing a core motif are enough to "
+             "call recognition sites; the shufflon-like call itself "
+             "requires --min-sites recognition sites (default: 2).",
+    )
+    p.add_argument(
+        "--min-sites", type=int, default=3,
+        help="Minimum number of recognition sites sharing a conserved "
+             "core for a cluster to be classified as shufflon-like "
+             "(default: 3).",
+    )
+    p.add_argument(
+        "--min-core-length", type=int, default=10,
+        help="Minimum length (bp) of the conserved core motif shared by "
+             "IR pairs in a cluster (default: 10).",
     )
     p.add_argument(
         "--cluster-distance", type=int, default=1000,
@@ -176,7 +190,9 @@ def parse_args(argv=None):
     )
     p.add_argument(
         "--skip-prokka", action="store_true",
-        help="Skip Prokka even for FASTA inputs (implies .faa/.gff exist alongside .fna).",
+        help="Skip Prokka for FASTA inputs. For each input FASTA "
+             "<name>.<ext>, files <name>.faa and <name>.gff must exist in "
+             "the same directory.",
     )
     p.add_argument(
         "--ko-profiles-dir",
@@ -187,8 +203,8 @@ def parse_args(argv=None):
              "inverton-like windows to assign KO accessions.",
     )
     p.add_argument(
-        "-v", "--verbose", action="count", default=1,
-        help="Increase verbosity (-v = INFO, -vv = DEBUG).",
+        "-v", "--verbose", action="count", default=0,
+        help="Print debug messages (default log level is INFO).",
     )
     p.add_argument(
         "-q", "--quiet", action="store_true",
@@ -205,17 +221,43 @@ def resolve_samples(args) -> list[Sample]:
 
     path = args.input_fasta
     if os.path.isdir(path):
-        return samples_from_fasta_dir(path)
+        samples = samples_from_fasta_dir(path)
     elif os.path.isfile(path):
-        return samples_from_single_fasta(path)
+        samples = samples_from_single_fasta(path)
     else:
         logger.error("Input path does not exist: %s", path)
         sys.exit(1)
 
+    if not samples:
+        logger.error(
+            "No FASTA files (.fasta, .fa, .fna, optionally .gz) found in %s", path,
+        )
+        sys.exit(1)
+
+    if args.skip_prokka:
+        # Pre-computed annotation must sit next to each FASTA.
+        missing = []
+        for sample in samples:
+            stem = os.path.join(os.path.dirname(sample.fna_path), sample.sample_id)
+            faa, gff = stem + ".faa", stem + ".gff"
+            if os.path.isfile(faa) and os.path.isfile(gff):
+                sample.faa_path, sample.gff_path = faa, gff
+                sample.needs_prokka = False
+            else:
+                missing.append(f"{faa} / {gff}")
+        if missing:
+            logger.error(
+                "--skip-prokka requires <name>.faa and <name>.gff next to each "
+                "input FASTA. Missing: %s", "; ".join(missing),
+            )
+            sys.exit(1)
+
+    return samples
+
 
 def main(argv=None):
     args = parse_args(argv)
-    verbosity = 0 if args.quiet else args.verbose
+    verbosity = 0 if args.quiet else min(2, 1 + args.verbose)
     setup_logging(verbosity)
 
     # Resolve HMM directory: user-supplied or bundled
@@ -225,7 +267,7 @@ def main(argv=None):
     logger.info("Output directory: %s", outdir)
 
     # ---- Check external tools ----
-    required_tools = ["hmmsearch", "hmmpress", "einverted"]
+    required_tools = ["hmmsearch", "einverted"]
     if not args.sample_sheet and not args.skip_prokka:
         required_tools.append("prokka")
 
@@ -287,6 +329,27 @@ def main(argv=None):
     # Validate all samples have required paths
     for s in samples:
         s.validate()
+        if not s.faa_path or not s.gff_path:
+            logger.error(
+                "Sample %s has no protein FASTA / GFF annotation", s.sample_id,
+            )
+            sys.exit(1)
+
+    # Contig sequences per sample.  Keyed by sample first: contig names
+    # are not unique across samples.  Falls back to the nucleotide FASTA
+    # when the GFF carries no ##FASTA section.
+    sample_sequences: dict[str, dict[str, str]] = {}
+    for s in samples:
+        seqs = parse_fasta_from_gff(s.gff_path)
+        if not seqs and s.fna_path and os.path.isfile(s.fna_path):
+            seqs = parse_fasta_file(s.fna_path)
+        if not seqs:
+            logger.error(
+                "No contig sequences for sample %s: the GFF has no ##FASTA "
+                "section and no nucleotide FASTA is available", s.sample_id,
+            )
+            sys.exit(1)
+        sample_sequences[s.sample_id] = seqs
 
     # ==================================================================
     # Step 2: Prepare HMM profiles + hmmsearch all profiles x all samples
@@ -389,15 +452,15 @@ def main(argv=None):
         ir_df = filter_irs_in_hmm_hits(ir_df, all_flanking_flat)
 
     # ==================================================================
-    # Step 5: Shufflon candidate filtering (density + CDS overlap)
+    # Step 5: Shufflon candidate filtering (density + core motif)
     # ==================================================================
     logger.info("=" * 60)
     logger.info("STEP 5: Shufflon candidate filtering")
     logger.info("=" * 60)
 
-    # Keep a copy of all quality-filtered IRs before the strict shufflon
-    # filter.  IRs that don't pass the shufflon criteria are still
-    # candidates for inverton-like classification in step 7.
+    # Keep a copy of all quality-filtered IRs before the shufflon
+    # candidate filter.  IRs that don't pass are still candidates for
+    # inverton-like classification in step 7.
     quality_ir_df = ir_df.copy() if not ir_df.empty else ir_df
 
     ir_df = filter_shufflon_candidates(
@@ -409,51 +472,74 @@ def main(argv=None):
         window_size=args.window_size,
     )
 
-    # Motif-based refinement: detect sfx sites missed by einverted
-    all_sequences = {}
-    for sample in samples:
-        if sample.gff_path and os.path.isfile(sample.gff_path):
-            seqs = parse_fasta_from_gff(sample.gff_path)
-            all_sequences.update(seqs)
-    if all_sequences:
-        ir_df = refine_sfx_sites(ir_df, all_sequences)
+    # Spans of the candidate clusters (before motif refinement removes
+    # extended pairs), used below to keep discarded pairs of a cluster
+    # from re-appearing as separate inverton candidates.
+    cluster_spans: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
+    if not ir_df.empty and "cluster_id" in ir_df.columns:
+        for _cid, grp in ir_df.groupby("cluster_id"):
+            key = (grp["sample_id"].iloc[0], grp["IR_Chr"].iloc[0])
+            cluster_spans[key].append((
+                int(grp[["LeftIRStart", "RightIRStart"]].min().min()),
+                int(grp[["LeftIRStop", "RightIRStop"]].max().max()),
+            ))
 
-    # Write candidate IRs per sample
-    for sample_id, group in ir_df.groupby("sample_id"):
-        cand_path = os.path.join(sdirs[sample_id]["shufflon"], "IRs_shufflon_candidates.tsv")
-        group.to_csv(cand_path, sep="\t", index=False)
+    # Motif-based refinement: recognition sites from the conserved core
+    ir_df, sites_df = refine_sfx_sites(
+        ir_df, sample_sequences, min_core=args.min_core_length,
+    )
+
+    # Write candidate IRs and recognition sites per sample
+    if not ir_df.empty:
+        for sample_id, group in ir_df.groupby("sample_id"):
+            cand_path = os.path.join(sdirs[sample_id]["shufflon"], "IRs_shufflon_candidates.tsv")
+            group.to_csv(cand_path, sep="\t", index=False)
+    if not sites_df.empty:
+        for sample_id, group in sites_df.groupby("sample_id"):
+            sites_path = os.path.join(sdirs[sample_id]["shufflon"], "recognition_sites.tsv")
+            group.to_csv(sites_path, sep="\t", index=False)
     logger.info("Shufflon candidate IRs: %d records", len(ir_df))
+    logger.info("Recognition sites: %d records", len(sites_df))
 
-    # Inverton candidates: quality-filtered IRs NOT in shufflon clusters.
+    # Inverton candidates: quality-filtered IRs NOT in candidate clusters.
     # These lack a cluster_id in the GFF, so extract_shufflon_windows
     # will group them by proximity and apply inverton-specific criteria.
+    # Pairs that were dropped from a candidate cluster (nested or
+    # extended pairs) lie inside that cluster's span and are excluded, so
+    # that one locus is not reported twice.
     shufflon_ir_df = ir_df
-    if not shufflon_ir_df.empty and not quality_ir_df.empty:
-        shufflon_keys = set(zip(
-            shufflon_ir_df["sample_id"],
-            shufflon_ir_df["IR_Chr"],
-            shufflon_ir_df["LeftIRStart"],
-            shufflon_ir_df["RightIRStart"],
-        ))
-        quality_keys = list(zip(
-            quality_ir_df["sample_id"],
-            quality_ir_df["IR_Chr"],
-            quality_ir_df["LeftIRStart"],
-            quality_ir_df["RightIRStart"],
-        ))
-        inverton_mask = [k not in shufflon_keys for k in quality_keys]
-        inverton_ir_df = quality_ir_df[inverton_mask].copy()
+    if quality_ir_df.empty:
+        inverton_ir_df = pd.DataFrame()
     else:
-        inverton_ir_df = quality_ir_df.copy() if not quality_ir_df.empty else pd.DataFrame()
+        shufflon_keys = set()
+        if not shufflon_ir_df.empty:
+            shufflon_keys = set(zip(
+                shufflon_ir_df["sample_id"],
+                shufflon_ir_df["IR_Chr"],
+                shufflon_ir_df["LeftIRStart"],
+                shufflon_ir_df["RightIRStart"],
+            ))
+
+        def _is_inverton_candidate(row) -> bool:
+            key = (row["sample_id"], row["IR_Chr"], row["LeftIRStart"], row["RightIRStart"])
+            if key in shufflon_keys:
+                return False
+            lo, hi = int(row["LeftIRStart"]), int(row["RightIRStop"])
+            for c_lo, c_hi in cluster_spans.get((row["sample_id"], row["IR_Chr"]), []):
+                if lo >= c_lo and hi <= c_hi:
+                    return False
+            return True
+
+        inverton_mask = quality_ir_df.apply(_is_inverton_candidate, axis=1)
+        inverton_ir_df = quality_ir_df[inverton_mask].copy()
 
     logger.info("Inverton candidate IRs: %d records", len(inverton_ir_df))
 
-    # Combined IR DataFrame for GFF generation (shufflon IRs carry
-    # cluster_id; inverton IRs do not — this distinction drives the
-    # classification logic in extract_shufflon_windows).
-    combined_ir_df = pd.concat(
-        [shufflon_ir_df, inverton_ir_df], ignore_index=True,
-    ) if not shufflon_ir_df.empty or not inverton_ir_df.empty else pd.DataFrame()
+    # Combined IR DataFrame for GFF generation (candidate-cluster IRs
+    # carry cluster_id; the others do not -- this distinction drives the
+    # grouping logic in extract_shufflon_windows).
+    frames = [df for df in (shufflon_ir_df, inverton_ir_df) if not df.empty]
+    combined_ir_df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
     # ==================================================================
     # Step 6: Generate and merge GFF files
@@ -471,7 +557,8 @@ def main(argv=None):
 
         # IR GFF (both shufflon + inverton candidates)
         sample_irs = combined_ir_df[combined_ir_df["sample_id"] == sample.sample_id] if not combined_ir_df.empty else combined_ir_df
-        ir_gff_map = ir_to_gff(sample_irs, sd["gff_ir"])
+        sample_sites = sites_df[sites_df["sample_id"] == sample.sample_id] if not sites_df.empty else sites_df
+        ir_gff_map = ir_to_gff(sample_irs, sd["gff_ir"], sites_df=sample_sites)
 
         # Merge into Prokka GFF
         extra_gffs = []
@@ -481,7 +568,10 @@ def main(argv=None):
             extra_gffs.append(ir_gff_map[sample.sample_id])
 
         merged_path = os.path.join(sd["gff_merged"], f"{sample.sample_id}.gff")
-        merge_gff_into_prokka(sample.gff_path, extra_gffs, merged_path)
+        merge_gff_into_prokka(
+            sample.gff_path, extra_gffs, merged_path,
+            fallback_sequences=sample_sequences[sample.sample_id],
+        )
 
     # ==================================================================
     # Step 7: Extract shufflon windows
@@ -506,6 +596,7 @@ def main(argv=None):
             sample_id=sample.sample_id,
             window_size=args.window_size,
             min_ir_pairs=args.min_ir_pairs,
+            min_sites=args.min_sites,
         )
         all_shufflon_windows.extend(shuf_wins)
         all_inverton_windows.extend(inv_wins)
@@ -588,6 +679,7 @@ def main(argv=None):
     logger.info("HMM hits (filtered):   %d", len(hmm_hits_df))
     logger.info("Flanking regions:      %d", len(all_flanking_flat))
     logger.info("Shufflon candidate IRs:%d", len(shufflon_ir_df))
+    logger.info("Recognition sites:     %d", len(sites_df))
     logger.info("Inverton candidate IRs:%d", len(inverton_ir_df))
     logger.info("Shufflon-like windows: %d", len(all_shufflon_windows))
     logger.info("Inverton-like windows: %d", len(all_inverton_windows))

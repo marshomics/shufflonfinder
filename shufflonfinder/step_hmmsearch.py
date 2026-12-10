@@ -26,7 +26,7 @@ def prepare_hmm_profiles(hmm_dir: str, work_dir: str) -> list[str]:
     """Decompress and prepare all HMM profiles from the hmms/ directory.
 
     Handles both .hmm and .hmm.gz files. Each profile is decompressed (if
-    needed) into work_dir and converted/pressed for hmmsearch.
+    needed) into work_dir.
 
     Args:
         hmm_dir: Directory containing .hmm or .hmm.gz files.
@@ -45,7 +45,10 @@ def prepare_hmm_profiles(hmm_dir: str, work_dir: str) -> list[str]:
     seen_names = set()
     unique_files = []
     for f in raw_files:
-        name = os.path.basename(f).replace(".gz", "").replace(".hmm", "")
+        name = os.path.basename(f)
+        for suffix in (".gz", ".hmm"):
+            if name.endswith(suffix):
+                name = name[: -len(suffix)]
         if name not in seen_names:
             seen_names.add(name)
             unique_files.append(f)
@@ -57,8 +60,9 @@ def prepare_hmm_profiles(hmm_dir: str, work_dir: str) -> list[str]:
 
     ready_profiles = []
     for src in sorted(unique_files):
-        basename = os.path.basename(src).replace(".gz", "")
-        profile_name = basename.replace(".hmm", "")
+        basename = os.path.basename(src)
+        if basename.endswith(".gz"):
+            basename = basename[: -len(".gz")]
         dest = os.path.join(work_dir, basename)
 
         # Decompress if gzipped
@@ -71,14 +75,8 @@ def prepare_hmm_profiles(hmm_dir: str, work_dir: str) -> list[str]:
             if not os.path.isfile(dest):
                 shutil.copy(src, dest)
 
-        # hmmpress for indexed search (skip if already pressed)
-        h3i_file = dest + ".h3i"
-        if not os.path.isfile(h3i_file):
-            try:
-                run_cmd(["hmmpress", "-f", dest], description=f"hmmpress {profile_name}")
-            except Exception as e:
-                logger.warning("hmmpress failed for %s: %s — will try hmmsearch anyway", profile_name, e)
-
+        # No hmmpress: hmmsearch reads plain HMM files directly (pressed
+        # databases are only needed by hmmscan).
         ready_profiles.append(dest)
 
     logger.info("Prepared %d HMM profiles for searching", len(ready_profiles))
@@ -103,7 +101,13 @@ def run_hmmsearch(
         Path to the tblout results file.
     """
     ensure_dir(outdir)
-    profile_name = os.path.basename(hmm_profile).replace(".hmm", "")
+    profile_name = os.path.basename(hmm_profile)
+    if profile_name.endswith(".hmm"):
+        profile_name = profile_name[: -len(".hmm")]
+    if "__" in profile_name:
+        raise ValueError(
+            f"HMM profile file names must not contain '__': {hmm_profile}"
+        )
     tblout = os.path.join(outdir, f"{sample.sample_id}__{profile_name}.tblout")
 
     cmd = [
@@ -154,11 +158,11 @@ def parse_hmmsearch_tblout(tblout_path: str, sample_id: str) -> pd.DataFrame:
         column derived from the filename.
     """
     # Extract profile name from filename (e.g., "sample__PF04917.tblout" -> "PF04917")
+    # The sample ID may itself contain "__", so split on the LAST one.
     basename = os.path.basename(tblout_path)
-    if "__" in basename:
-        profile_name = basename.split("__", 1)[1].replace(".tblout", "")
-    else:
-        profile_name = basename.replace(".tblout", "")
+    if basename.endswith(".tblout"):
+        basename = basename[: -len(".tblout")]
+    profile_name = basename.rsplit("__", 1)[1] if "__" in basename else basename
 
     rows = []
     with open(tblout_path) as fh:
