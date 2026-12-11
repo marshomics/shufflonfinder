@@ -5,7 +5,7 @@ import random
 import pandas as pd
 import pytest
 
-from shufflonfinder import step_gff, step_phava
+from shufflonfinder import step_gff, step_phava, step_sites
 from shufflonfinder.step_gff import Feature
 from shufflonfinder.step_hmmsearch import parse_hmmsearch_tblout
 
@@ -186,94 +186,11 @@ def test_contig_names_are_mapped_back(tmp_path):
     assert map_contig_names(str(orig), str(prok)) == {}
 
 
-# --------------------------------------------------------------------------
-# core motif
-# --------------------------------------------------------------------------
-
-def test_core_from_r64_pairs():
-    pairs = [
-        ("GTGCCAATCCGGTACCTGGA", "TCCAGGTACCGGATTGGCAC"),
-        ("TGGCCTACGTGCCAATCCGGT", "ACCGGATTGGCACGTAGGCCA"),
-        ("CGTGCCAATCCGGTACGTGG", "CCACGTACCGGATTGGCACG"),
-    ]
-    core, support = step_phava._derive_core_motif(pairs)
-    assert step_phava._canonical(core) == step_phava._canonical(CORE)
-    assert support == 3
-
-
-def test_core_is_strand_independent_and_tolerates_outliers():
-    # R621a: one pair has its left arm on the + site, two on - sites,
-    # plus an unrelated chance IR pair in the same cluster.
-    pairs = [
-        ("CGTGCCAATCCGGTACCTGGA", "TCCAGGTACCGGATTGGCACG"),
-        ("CCAGGTACCGGATTGGCACGTAGGCCAG", "CTGGCCTACGTGCCAATCCGGTACCTGG"),
-        ("CCAAGTACCGGATTGGCAC", "GTGCCAATCCGGTACGTGG"),
-        ("TTTTCCGTTTACGCTG", "CAGCGTTAAAGGAAAA"),
-    ]
-    core, support = step_phava._derive_core_motif(pairs)
-    # These three pairs happen to share 15 bp (core + "AC"); trimming to the
-    # motif common to ALL sites is done later by _maximise_site_count.
-    assert CORE in core or CORE in step_phava._reverse_complement(core)
-    assert support == 3
-
-
-def test_core_is_trimmed_to_motif_shared_by_most_sites():
-    seq, sites = synthetic_shufflon()
-    start, end = sites[0][0] - 100, sites[-1][1] + 100
-    # a 15-bp core shared by only some sites must shrink to the 13-bp core
-    trimmed = step_phava._maximise_site_count(seq, "GTGCCAATCCGGTAC", start, end, min_core=10)
-    assert trimmed == CORE
-    assert len(step_phava._find_core_occurrences(seq, trimmed, start, end)) == 7
-    # a core that already matches every site is left alone
-    assert step_phava._maximise_site_count(seq, CORE, start, end, min_core=10) == CORE
-
-
-def test_no_core_for_unrelated_pairs():
-    pairs = [
-        ("CCGACGTCGGTAA", "TTATCGACGTCGG"),
-        ("TTTTCCGTTTACGCTG", "CAGCGTTAAAGGAAAA"),
-        ("AGAAGTGTTGGTGATAATGA", "TCATTATCCCCAGAACTTCT"),
-    ]
-    assert step_phava._derive_core_motif(pairs) == ("", 0)
 
 
 # --------------------------------------------------------------------------
 # recognition sites
 # --------------------------------------------------------------------------
-
-def test_all_sites_recovered_from_three_pairs():
-    seq, sites = synthetic_shufflon()
-    # pairs as einverted reports them for R64: (1,2), (3,4), (6,7); site 5 unpaired
-    rows = [pair_row(seq, sites[a][:2], sites[b][:2]) for a, b in ((0, 1), (2, 3), (5, 6))]
-    ir_df, sites_df = step_phava.refine_sfx_sites(pd.DataFrame(rows), {"S": {"c1": seq}})
-    assert len(ir_df) == 3
-    got = [(r.SiteStart, r.SiteStop, r.Strand) for r in sites_df.sort_values("SiteStart").itertuples()]
-    expected = [
-        (s, s + len(CORE), st) if st == "+" else (e - len(CORE), e, st)
-        for s, e, st in sites
-    ]
-    assert got == expected
-    assert set(sites_df["core_motif"]) == {CORE}
-    assert list(sites_df.sort_values("SiteStart")["in_einverted_arm"]) == [True, True, True, True, False, True, True]
-
-
-def test_core_orientation_follows_leftmost_site():
-    seq, sites = synthetic_shufflon()
-    # use only pairs whose LEFT arm is a (-) site: (2,3) and (4,6)
-    rows = [pair_row(seq, sites[a][:2], sites[b][:2]) for a, b in ((1, 2), (3, 5))]
-    _, sites_df = step_phava.refine_sfx_sites(pd.DataFrame(rows), {"S": {"c1": seq}})
-    sites_df = sites_df.sort_values("SiteStart")
-    assert list(sites_df["Strand"]) == [st for _, _, st in sites]
-    assert set(sites_df["core_motif"]) == {CORE}
-
-
-def test_palindromic_site_is_reported_once():
-    # the 14-bp palindrome TTTCGTATACGAAA contains TTTCGTATACGAA on both strands
-    filler = "GCGCGGCCAGTCAGTCCGGA"
-    seq = filler * 3 + "TTTCGTATACGAAA" + filler * 10 + "TTTCGTATACGAAA" + filler * 3
-    hits = step_phava._find_core_occurrences(seq, "TTTCGTATACGAA", 0, len(seq))
-    assert [(e - s, st) for s, e, st in hits] == [(14, "."), (14, ".")]
-    assert all(seq[s:e] == "TTTCGTATACGAAA" for s, e, _ in hits)
 
 
 def test_empty_ir_table_round_trips(tmp_path):
@@ -289,58 +206,6 @@ def test_empty_ir_table_round_trips(tmp_path):
     combined = step_phava.combine_ir_tables([(str(tmp_path), "S", [])], str(out))
     assert combined.empty and "sample_id" in combined.columns
     assert pd.read_csv(out, sep="\t").empty
-
-
-def test_seed_only_pairs_seed_the_core_but_are_not_reported():
-    seq, sites = synthetic_shufflon()
-    # one ordinary pair (sites 6,7) plus one long pair bridging sites 2-3 / 4-5,
-    # as einverted reports for the reverse complement of R64
-    rows = [pair_row(seq, sites[5][:2], sites[6][:2])]
-    bridge = pair_row(seq, (sites[1][0], sites[2][1]), (sites[3][0], sites[4][1]))
-    rows.append(bridge)
-    df = pd.DataFrame(rows)
-    df["seed_only"] = [False, True]
-    ir_df, sites_df = step_phava.refine_sfx_sites(df, {"S": {"c1": seq}})
-    assert len(ir_df) == 1 and "seed_only" not in ir_df.columns
-    assert len(sites_df) == 7
-    assert list(sites_df.sort_values("SiteStart")["Strand"]) == [st for _, _, st in sites]
-
-
-def test_clusters_resolving_to_the_same_sites_are_merged():
-    seq, sites = synthetic_shufflon()
-    rows = [
-        pair_row(seq, sites[0][:2], sites[1][:2], cluster="S_cluster_1"),
-        pair_row(seq, (sites[0][0], sites[0][0] + 13), (sites[1][1] - 13, sites[1][1]), cluster="S_cluster_1"),
-        pair_row(seq, sites[5][:2], sites[6][:2], cluster="S_cluster_2"),
-        pair_row(seq, (sites[5][0], sites[5][0] + 13), (sites[6][1] - 13, sites[6][1]), cluster="S_cluster_2"),
-    ]
-    ir_df, sites_df = step_phava.refine_sfx_sites(pd.DataFrame(rows), {"S": {"c1": seq}})
-    assert set(ir_df["cluster_id"]) == {"S_cluster_1"}
-    assert set(sites_df["cluster_id"]) == {"S_cluster_1"}
-    assert len(sites_df) == 7
-    assert sites_df[["SiteStart", "SiteStop"]].drop_duplicates().shape[0] == 7
-    # sites covered by arms of either original cluster are flagged
-    flags = list(sites_df.sort_values("SiteStart")["in_einverted_arm"])
-    assert flags == [True, True, False, False, False, True, True]
-
-
-def test_sequences_are_looked_up_per_sample():
-    seq_a, sites_a = synthetic_shufflon(seed=1)
-    seq_b, sites_b = synthetic_shufflon(seed=2, flank=900)
-    rows = [pair_row(seq_a, sites_a[a][:2], sites_a[b][:2], cluster="A_cluster_1", sample="A") for a, b in ((0, 1), (2, 3))]
-    rows += [pair_row(seq_b, sites_b[a][:2], sites_b[b][:2], cluster="B_cluster_1", sample="B") for a, b in ((0, 1), (2, 3))]
-    # both samples use the same contig name
-    _, sites_df = step_phava.refine_sfx_sites(
-        pd.DataFrame(rows), {"A": {"c1": seq_a}, "B": {"c1": seq_b}},
-    )
-    assert sites_df.groupby("sample_id").size().to_dict() == {"A": 7, "B": 7}
-    for sample, seq in (("A", seq_a), ("B", seq_b)):
-        sub = sites_df[sites_df["sample_id"] == sample]
-        for r in sub.itertuples():
-            assert seq[r.SiteStart:r.SiteStop] in (CORE, rc(CORE))
-    # a sequence that does not match the IR table is an error, not a silent wrong answer
-    with pytest.raises(ValueError):
-        step_phava.refine_sfx_sites(pd.DataFrame(rows), {"A": {"c1": seq_b}, "B": {"c1": seq_b}})
 
 
 # --------------------------------------------------------------------------
@@ -378,85 +243,131 @@ def layout_from(pattern):
 
 
 @pytest.mark.parametrize("pattern,expected", [
-    ("+ 548 - 8 + 543 - 8 + 467 - 8 + 516 -", "sites"),   # TP114
-    ("+ 499 - 8 + 467 - 8 + 316 + 548 -", "sites"),       # R64
-    ("+ 495 - 314 - 8 + 467 - 8 + 548 -", "sites"),       # R621a
-    ("+ 548 - 8 + 543 -", "sites"),                       # pHNSHP45 (two segments)
-    ("+ 8 - 467 + 8 - 516 +", "sites"),                   # shufflon cut at a contig end
-    ("+ 560 -", ""),                                      # a single inverton
-    ("+ 560 - 300 +", ""),                                # no junction
-    ("+ 560 + 8 + 560 +", ""),                            # direct repeats
-    ("+ 500 - 8 + 500 +", ""),                            # right end points outward
-    ("+ 4 - 454 + 524 -", ""),                            # hairpin pair + 2 copies (Neisseria DUS)
-    ("+ 47 - 8 + 46 - 84 +", ""),                         # short interspersed repeats
-    ("+ 500 - 8 + 500 - 8 - 500 -", ""),                  # junction of two same-strand sites
-    ("+ 500 - 8 +", ""),                                  # one segment only
+    ("+ 548 - 8 + 543 - 8 + 467 - 8 + 516 -", "paired"),      # TP114
+    ("+ 499 - 8 + 467 - 8 + 316 + 548 -", "paired"),          # R64
+    ("+ 495 - 314 - 8 + 467 - 8 + 548 -", "paired"),          # R621a
+    ("+ 548 - 8 + 543 -", "paired"),                          # pHNSHP45 (two segments)
+    ("+ 8 - 467 + 8 - 516 +", "paired"),                      # shufflon cut at a contig end
+    ("+ 8 - 467 + 8 - 516 + 8 -", ""),                        # hairpins only: junctions at both ends
+    ("+ 500 - 8 + 500 + 500 + 500 -", "paired"),              # units of one and three segments
+    ("+ 366 + 512 + 873 - 272 - 367 - 1319 - 322 -", "convergent"),   # CP085531.1
+    ("+ 455 - 273 -", "convergent"),                          # CP008900.1
+    ("+ 560 -", ""),                                          # a single inverton
+    ("+ 560 - 300 +", ""),                                    # not units
+    ("+ 560 + 8 + 560 +", ""),                                # direct repeats
+    ("+ 500 - 8 + 500 +", ""),                                # right end points outward
+    ("+ 4 - 454 + 524 -", ""),                                # hairpin pair + 2 copies (Neisseria DUS)
+    ("+ 47 - 8 + 46 - 84 +", ""),                             # short interspersed repeats
+    ("+ 500 - 8 + 500 - 8 - 500 -", ""),                      # junction of two same-strand sites
+    ("+ 500 - 8 +", ""),                                      # one segment only
+    ("+ 793 - 231 + 792 - 834 + 793 -", ""),                  # three copies of IS26 (terminal inverted repeats)
     # twelve dispersed DNA-uptake sequences with one hairpin pair (N. meningitidis MC58)
     ("+ 8 - 454 + 528 - 1334 + 458 - 1396 + 1071 + 490 - 244 + 637 - 199 +", ""),
-    ("+ 500 - 8 + 500 + 500 + 500 -", ""),                # two single-site boundaries, one junction
 ])
-def test_site_based_classification(pattern, expected):
-    assert step_gff._shufflon_evidence([], site_features(layout_from(pattern))) == expected
+def test_site_architecture(pattern, expected):
+    arch = step_sites.classify_architecture(layout_from(pattern))
+    assert arch.shufflon_class == expected, arch.reason
 
 
-def test_classification_is_strand_invariant():
+def test_architecture_does_not_depend_on_strand_or_core_orientation():
     for pattern in ("+ 548 - 8 + 543 - 8 + 467 - 8 + 516 -", "+ 499 - 8 + 467 - 8 + 316 + 548 -",
                     "+ 8 - 467 + 8 - 516 +", "+ 4 - 454 + 524 -", "+ 500 - 8 + 500 +",
+                    "+ 366 + 512 + 873 - 272 - 367 -", "+ 455 - 273 -", "+ 793 - 231 + 792 -",
                     "+ 8 - 454 + 528 - 1334 + 458 - 1396 + 1071 + 490 - 244 + 637 - 199 +"):
         layout = layout_from(pattern)
         total = layout[-1][1]
         flipped = sorted((total - e, total - s, "+" if st == "-" else "-") for s, e, st in layout)
-        # also under a global relabelling of the core orientation
         relabelled = [(s, e, "+" if st == "-" else "-") for s, e, st in layout]
-        ref = step_gff._shufflon_evidence([], site_features(layout))
-        assert step_gff._shufflon_evidence([], site_features(flipped)) == ref
-        assert step_gff._shufflon_evidence([], site_features(relabelled)) == ref
+        ref = step_sites.classify_architecture(layout)
+        assert step_sites.classify_architecture(flipped).shufflon_class == ref.shufflon_class
+        other = step_sites.classify_architecture(relabelled)
+        assert other.shufflon_class == ref.shufflon_class
+        if ref.shufflon_class:
+            assert other.text == ref.text          # reported orientation is fixed by the layout
 
 
-def test_no_shared_core_is_never_shufflon_like():
-    arms = [Feature("c1", "einverted", "inverted_repeat", p, p + 15, "+" if i % 2 == 0 else "-",
-                    f"ID=inverted_repeat_{i // 2 + 1:02d}_{'FOR' if i % 2 == 0 else 'REV'};"
-                    f"Name=inverted_repeat_{i // 2 + 1:02d}_{'FOR' if i % 2 == 0 else 'REV'}")
-            for i, p in enumerate((0, 500, 520, 1000, 1020, 1500, 1520, 2000))]
-    assert step_gff._shufflon_evidence(arms, []) == ""
+def test_site_gff_round_trip_and_window(tmp_path):
+    """Called sites written to GFF come back as one shufflon-like window with segments."""
+    seq, sites = synthetic_shufflon()
+    region = type("R", (), dict(sample_id="S", contig="c1", cds_start=len(seq) - 540, cds_end=len(seq) - 10,
+                                flank_start=1, flank_end=len(seq)))()
+    sites_df, clusters_df = step_sites.call_recognition_sites([region], {"S": {"c1": seq}})
+    assert clusters_df["call"].sum() == 1 and (sites_df["call"]).sum() == 7
+    gff = step_gff.ir_to_gff(pd.DataFrame(), str(tmp_path / "ir"), sites_df=sites_df)["S"]
+    merged = tmp_path / "S.gff"
+    merged.write_text(open(gff).read() + "##FASTA\n>c1\n" + seq + "\n")
+    info = {row["cluster_id"]: row for row in clusters_df.to_dict("records")}
+    shuf, inv = step_gff.extract_shufflon_windows(
+        str(merged), str(tmp_path / "s"), str(tmp_path / "i"), sample_id="S", site_clusters=info,
+    )
+    assert len(shuf) == 1 and not inv
+    win = shuf[0]
+    assert win.shufflon_class == "paired" and len(win.segments) == 4
+    assert win.site_architecture == "+ S - J + S - J + S + S -"
+    assert [(f.start, f.strand) for f in win.site_features] == [(s, st) if st == "+" else (e - 13, st) for s, e, st in sites]
+    df = step_gff.shufflon_windows_to_tsv(shuf, str(tmp_path / "summary.tsv"))
+    assert df["shufflon_class"].iloc[0] == "paired" and df["n_recognition_sites"].iloc[0] == 7
 
 
-def test_sites_are_followed_beyond_the_seed_pairs():
-    # segments longer than 500 bp; both seed pairs lie on sites 3 and 4 only
-    seq, sites = synthetic_shufflon(spacers=(720, 8, 700, 8, 650, 720))
-    rows = [
-        pair_row(seq, sites[2][:2], sites[3][:2]),
-        pair_row(seq, (sites[2][0], sites[2][0] + 13), (sites[3][1] - 13, sites[3][1])),
-    ]
-    _, sites_df = step_phava.refine_sfx_sites(pd.DataFrame(rows), {"S": {"c1": seq}})
-    assert len(sites_df) == 7
+def test_window_of_a_locus_spanning_the_origin(tmp_path):
+    seq, sites = synthetic_shufflon(flank=3000)
+    cut = sites[3][0] + 200                      # inside the second segment... of the linear layout
+    length = len(seq)
+    rot = seq[cut:] + seq[:cut]
+    gene = (sites[-1][1] + 60 - cut, sites[-1][1] + 1200 - cut)          # 0-based, right of the locus
+    region = type("R", (), dict(sample_id="S", contig="c1", cds_start=gene[0] + 1, cds_end=gene[1],
+                                flank_start=max(1, gene[0] - 5000), flank_end=min(length, gene[1] + 5000)))()
+    sites_df, clusters_df = step_sites.call_recognition_sites([region], {"S": {"c1": rot}}, circular=True)
+    row = clusters_df[clusters_df["call"]].iloc[0]
+    assert row["n_sites"] == 7 and row["wraps_origin"] and row["start"] > row["end"]
+    gff = step_gff.ir_to_gff(pd.DataFrame(), str(tmp_path / "ir"), sites_df=sites_df)["S"]
+    merged = tmp_path / "S.gff"
+    merged.write_text(open(gff).read() + "##FASTA\n>c1\n" + rot + "\n")
+    info = {r["cluster_id"]: r for r in clusters_df.to_dict("records")}
+    shuf, _ = step_gff.extract_shufflon_windows(
+        str(merged), str(tmp_path / "s"), str(tmp_path / "i"), sample_id="S", site_clusters=info,
+    )
+    win = shuf[0]
+    assert win.window_start > win.window_end and len(win.segments) == 4
+    assert win.site_architecture == "+ S - J + S - J + S + S -"
+    # the window sequence is the locus as one piece: it contains all seven sites in order
+    text = open(win.gff_path).read()
+    window_seq = text.split("##FASTA\n")[1].split("\n")[1]
+    assert window_seq == (rot + rot)[win.window_start:win.window_start + win.window_length]
+    assert len(step_sites.find_core_occurrences(window_seq, CORE, 0, len(window_seq))) == 7
+    df = step_gff.shufflon_windows_to_tsv(shuf, str(tmp_path / "summary.tsv"))
+    assert bool(df["wraps_origin"].iloc[0])
 
 
-# --------------------------------------------------------------------------
-# einverted-dependent test (skipped when EMBOSS is not installed)
-# --------------------------------------------------------------------------
+def test_rna_gene_intervals_from_gff(tmp_path):
+    gff = tmp_path / "a.gff"
+    gff.write_text("##gff-version 3\nc1\tAragorn\ttRNA\t101\t176\t.\t+\t.\tID=t1\n"
+                   "c1\tProdigal\tCDS\t500\t900\t.\t+\t0\tID=c\nc2\tbarrnap\trRNA\t1\t1500\t.\t-\t.\tID=r\n##FASTA\n>c1\nACGT\n")
+    assert dict(step_gff.parse_rna_genes_from_gff(str(gff))) == {"c1": [(100, 176)], "c2": [(0, 1500)]}
+
 
 @pytest.mark.skipif(__import__("shutil").which("einverted") is None, reason="einverted not installed")
-def test_detection_is_identical_on_both_strands(tmp_path):
-    """The same sites must be found on a sequence and on its reverse complement."""
-    seq, sites = synthetic_shufflon(seed=7)
+def test_inverted_repeats_are_identical_on_both_strands(tmp_path):
+    """Pooling einverted runs on both orientations gives the same pairs for a sequence and its reverse complement."""
+    seq, _ = synthetic_shufflon(seed=7)
     results = {}
     for name, s in (("fwd", seq), ("rev", rc(seq))):
         fa = tmp_path / f"{name}.fa"
         fa.write_text(f">S__x\n{s}\n")
         raw = step_phava.einverted_both_orientations(str(fa), str(tmp_path / name), cpus=2)
-        irs = step_phava.annotate_ir_sequences(raw, {"S__x": s})
-        df = step_phava.irs_to_dataframe(irs)
-        df = step_phava.filter_ir_table(df, min_arm_length=13, min_identity=85.0)
-        df["IR_Chr"] = "c1"
-        df["sample_id"] = "S"
-        df["cluster_id"] = "S_cluster_1"
-        _, sites_df = step_phava.refine_sfx_sites(df, {"S": {"c1": s}})
-        results[name] = sorted((r.SiteStart, r.SiteStop, r.Strand) for r in sites_df.itertuples())
-    expected_fwd = sorted(
-        (s_, s_ + len(CORE), st) if st == "+" else (e_ - len(CORE), e_, st) for s_, e_, st in sites
-    )
+        results[name] = sorted(tuple(r[1:]) for r in raw)
     L = len(seq)
-    expected_rev = sorted((L - e_, L - s_, "+" if st == "-" else "-") for s_, e_, st in expected_fwd)
-    assert results["fwd"] == expected_fwd
-    assert results["rev"] == expected_rev
+    mirrored = sorted((L - r_e, L - r_s, L - l_e, L - l_s) for l_s, l_e, r_s, r_e in results["rev"])
+    assert results["fwd"] == mirrored
+
+
+def test_sample_without_proteins_is_not_a_failure(tmp_path):
+    """An empty protein FASTA (a short contig with no CDS) gives no hits instead of an hmmsearch error."""
+    from types import SimpleNamespace
+    from shufflonfinder import step_hmmsearch
+    faa = tmp_path / "empty.faa"
+    faa.write_text("")
+    sample = SimpleNamespace(sample_id="s", faa_path=str(faa))
+    assert step_hmmsearch.run_hmmsearch_all_profiles(sample, ["missing.hmm"], str(tmp_path / "out")) == []
+    faa.write_text(">p1\nMKT\n")
+    assert step_hmmsearch._has_sequences(str(faa))

@@ -20,6 +20,7 @@ import pandas as pd
 
 from .sample_sheet import Sample
 from .step_flanking import FlankingRegion, parse_cds_from_gff
+from .step_sites import classify_architecture
 from .utils import ensure_dir
 
 logger = logging.getLogger("shufflonfinder")
@@ -145,7 +146,8 @@ def ir_to_gff(
                RightIRStart, RightIRStop, sample_id.
         output_dir: Directory to write per-sample .gff files.
         sites_df: Optional recognition-site table from
-               ``refine_sfx_sites`` (columns ``SITE_COLUMNS``).
+               ``step_sites.call_recognition_sites`` (columns
+               ``step_sites.SITE_COLUMNS``).
 
     Returns:
         Dict mapping sample_id -> path to the IR GFF file.
@@ -196,17 +198,22 @@ def ir_to_gff(
                     n_ir += 1
             if have_sites:
                 group = sites_df[sites_df["sample_id"] == sample_id]
-                group = group.sort_values(["IR_Chr", "SiteStart"])
+                group = group.sort_values(["IR_Chr", "cluster_id", "site_index"])
                 for counter, (_, row) in enumerate(group.iterrows(), start=1):
                     seq_num = f"{counter:02d}"
+                    class_attr = (
+                        f";shufflon_class={row['shufflon_class']}" if row["shufflon_class"] else ""
+                    )
                     writer.writerow([
                         row["IR_Chr"], "motif_search", "recognition_site",
                         int(row["SiteStart"]) + 1, int(row["SiteStop"]),
                         ".", row["Strand"], ".",
                         f"ID=recognition_site_{seq_num};Name=recognition_site_{seq_num}"
                         f";core_motif={row['core_motif']}"
-                        f";n_supporting_pairs={int(row['n_supporting_pairs'])}"
-                        f";cluster_id={row['cluster_id']}",
+                        f";cluster_id={row['cluster_id']}"
+                        f";site_index={int(row['site_index'])}"
+                        f";call={1 if bool(row['call']) else 0}"
+                        f"{class_attr}",
                     ])
                     n_site += 1
         files[sample_id] = gff_path
@@ -216,6 +223,37 @@ def ir_to_gff(
         )
 
     return files
+
+
+RNA_GENE_TYPES = ("tRNA", "rRNA", "tmRNA")
+
+
+def parse_rna_genes_from_gff(gff_path: str) -> dict[str, list[tuple[int, int]]]:
+    """Intervals of annotated tRNA, rRNA and tmRNA genes per contig.
+
+    Returns ``{contig_id: [(start, end), ...]}`` with 0-based half-open
+    coordinates.  Copies of an RNA gene share long exact motifs for
+    structural reasons, so recurring motifs inside them are not
+    recognition sites.  An annotation without RNA gene features gives
+    an empty result.
+    """
+    genes: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    if not gff_path or not os.path.isfile(gff_path):
+        return genes
+    with open(gff_path) as fh:
+        for line in fh:
+            if line.startswith("##FASTA"):
+                break
+            if line.startswith("#"):
+                continue
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) < 9 or fields[2] not in RNA_GENE_TYPES:
+                continue
+            try:
+                genes[fields[0]].append((int(fields[3]) - 1, int(fields[4])))
+            except ValueError:
+                continue
+    return genes
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +413,9 @@ class ShufflonWindow:
     category: str = ""
     core_motif: str = ""
     site_architecture: str = ""
+    shufflon_class: str = ""        # "paired" or "convergent" for shufflon-like windows
+    window_length: int = 0
+    cluster_info: dict = field(default_factory=dict)   # evidence columns of the site cluster
 
 
 def parse_gff_with_fasta(gff_path: str):
@@ -636,140 +677,8 @@ def _ir_pairs_from_features(ir_features: list[Feature]) -> dict[int, dict]:
     return {k: v for k, v in pairs.items() if "for" in v and "rev" in v}
 
 
-def _site_architecture(
-    site_features: list[Feature],
-    junction_gap: int = 20,
-    min_segment_bp: int = 100,
-) -> str:
-    """Compact description of the site layout, e.g. ``+ S - J + S -``.
-
-    Sites are listed left to right by strand; the gap between two
-    consecutive sites is ``J`` (junction, <= ``junction_gap`` bp),
-    ``S`` (segment, >= ``min_segment_bp``) or ``x`` (neither).
-    """
-    sites = sorted(site_features, key=lambda f: f.start)
-    if not sites:
-        return ""
-    parts = [sites[0].strand]
-    for left, right in zip(sites, sites[1:]):
-        gap = right.start - left.end
-        if 0 <= gap <= junction_gap:
-            parts.append("J")
-        elif gap >= min_segment_bp:
-            parts.append("S")
-        else:
-            parts.append("x")
-        parts.append(right.strand)
-    return " ".join(parts)
-
-
-def _shufflon_evidence(
-    ir_features: list[Feature],
-    site_features: list[Feature] | None = None,
-    min_sites: int = 3,
-    site_junction_gap: int = 20,
-    min_segment_bp: int = 100,
-    min_segments: int = 2,
-) -> str:
-    """Decide whether a cluster has shufflon-like organisation.
-
-    A shufflon is a set of contiguous invertible segments.  Each
-    segment is delimited by recognition sites, and neighbouring segments
-    are separated only by a junction: two sites lying back to back.  The
-    call is made from the recognition sites (occurrences of the
-    conserved core) alone:
-
-      1. at least ``min_sites`` sites share the core;
-      2. every gap between consecutive sites is either a junction
-         (<= ``site_junction_gap`` bp) or a segment
-         (>= ``min_segment_bp``);
-      3. there is at least one junction, the two sites of every
-         junction are in opposite orientation, and all junctions have
-         the same orientation pattern;
-      4. there are at least ``min_segments`` segments;
-      5. an outermost site that borders a segment points the same way
-         as the junction site on the far side of a junction would,
-         i.e. into the shufflon (if junctions read ``- J +``, the
-         leftmost site is ``+`` and the rightmost ``-``);
-      6. the segments are contiguous: junctions outnumber the places
-         where two segments are separated by a single site.  R64 and
-         R621a have one such single-site boundary (segments D and A
-         share a site) against two junctions; the other five shufflons
-         have none.  Dispersed copies of a repeat that happen to be
-         >= ``min_segment_bp`` apart fail this condition (a 7-kb
-         stretch of N. meningitidis MC58 holds twelve DNA-uptake
-         sequences forming one hairpin pair and nine single-site
-         boundaries).
-
-    These conditions are preserved by every inversion between two
-    sites, are independent of which strand is given, and tolerate a
-    shufflon truncated at a contig end.  In the seven IncI1 / IncI2 /
-    IncK shufflons examined (R64, TP114, R721, ColIb-P9, R621a, pCT,
-    pHNSHP45) every junction gap is 8 bp and every segment gap is
-    >= 314 bp.  Arrays of short interspersed repeats (e.g. Neisseria
-    dRS3 or DNA-uptake sequences) also share a core in both
-    orientations but fail conditions 2, 3, 5 or 6.
-
-    A cluster without a shared core is never shufflon-like: sites
-    recognised by one recombinase necessarily share sequence.
-
-    Returns ``"sites"`` when the conditions hold, otherwise ``""``.
-    ``ir_features`` is accepted for interface stability and not used.
-    """
-    sites = sorted(site_features or [], key=lambda f: f.start)
-    if len(sites) < min_sites:
-        return ""
-
-    gaps = [right.start - left.end for left, right in zip(sites, sites[1:])]
-    kinds = []
-    for gap in gaps:
-        if 0 <= gap <= site_junction_gap:
-            kinds.append("J")
-        elif gap >= min_segment_bp:
-            kinds.append("S")
-        else:
-            return ""                      # condition 2
-
-    if kinds.count("J") < 1 or kinds.count("S") < min_segments:
-        return ""                          # conditions 3 (existence) and 4
-
-    single_site_boundaries = sum(
-        1 for a, b in zip(kinds, kinds[1:]) if a == "S" and b == "S"
-    )
-    if kinds.count("J") <= single_site_boundaries:
-        return ""                          # condition 6
-
-    palindromic = all(s.strand == "." for s in sites)
-    if palindromic:
-        return "sites"
-
-    patterns = {
-        (sites[i].strand, sites[i + 1].strand)
-        for i, kind in enumerate(kinds) if kind == "J"
-    }
-    if len(patterns) != 1:
-        return ""                          # condition 3 (consistency)
-    left_strand, right_strand = next(iter(patterns))
-    if left_strand == right_strand or "." in (left_strand, right_strand):
-        return ""                          # condition 3 (opposite orientation)
-
-    # condition 5
-    if kinds[0] == "S" and sites[0].strand != right_strand:
-        return ""
-    if kinds[-1] == "S" and sites[-1].strand != left_strand:
-        return ""
-
-    return "sites"
-
-
-def _is_shufflon_like(ir_features, site_features=None, **kwargs) -> bool:
-    """Boolean form of :func:`_shufflon_evidence`."""
-    return bool(_shufflon_evidence(ir_features, site_features, **kwargs))
-
-
 def _safe_name(text: str) -> str:
-    """Make a string safe for use in a file name (Prokka --compliant
-    contig IDs such as ``gnl|Prokka|ABC_1`` contain shell metacharacters)."""
+    """Make a string safe for use in a file name."""
     return re.sub(r"[^A-Za-z0-9._-]+", "_", text).strip("_")
 
 
@@ -788,6 +697,49 @@ def _ir_near_hmm_hit(
     return False
 
 
+class _ContigView:
+    """A contig, optionally rotated so that a locus spanning its first base is contiguous.
+
+    ``cut`` is the 0-based genome position that becomes position 0 of
+    the view.  With ``cut == 0`` the view is the contig itself.
+    """
+
+    def __init__(self, seq: str, cut: int = 0):
+        self.cut = cut
+        self.length = len(seq)
+        self.seq = seq[cut:] + seq[:cut] if cut else seq
+        self._orig: dict[int, Feature] = {}
+
+    def fwd(self, feat: Feature) -> Feature | None:
+        """Feature in view coordinates; None if it straddles the cut."""
+        if not self.cut:
+            self._orig[id(feat)] = feat
+            return feat
+        start = (feat.start - self.cut) % self.length
+        end = start + (feat.end - feat.start)
+        if end > self.length:
+            return None
+        out = Feature(feat.seqid, feat.source, feat.type, start, end, feat.strand, feat.attributes)
+        self._orig[id(out)] = feat
+        return out
+
+    def many(self, feats: list[Feature]) -> list[Feature]:
+        out = [self.fwd(f) for f in feats]
+        return sorted((f for f in out if f is not None), key=lambda f: f.start)
+
+    def orig(self, feat: Feature) -> Feature:
+        return self._orig.get(id(feat), feat)
+
+    def back(self, pos: int) -> int:
+        """0-based view position -> 0-based genome position."""
+        return (pos + self.cut) % self.length if self.cut else pos
+
+
+def _site_order(feat: Feature) -> tuple[int, int]:
+    index = _parse_gff_attributes(feat.attributes).get("site_index", "")
+    return (int(index) if index.isdigit() else 0, feat.start)
+
+
 def extract_shufflon_windows(
     merged_gff: str,
     shufflon_output_dir: str,
@@ -795,27 +747,31 @@ def extract_shufflon_windows(
     sample_id: str = "",
     window_size: int = 3000,
     inverton_hmm_distance: int = 2000,
-    min_sites: int = 3,
     site_junction_gap: int = 20,
-    min_segment_bp: int = 100,
+    site_clusters: dict[str, dict] | None = None,
 ) -> tuple[list[ShufflonWindow], list[ShufflonWindow]]:
-    """Extract and classify GFF+FASTA windows from merged annotations.
+    """Extract GFF+FASTA windows for shufflon-like and inverton-like loci.
 
-    Each cluster of nearby IRs is classified as shufflon-like or
-    inverton-like:
+      * Shufflon-like -- one window per cluster of recognition sites
+        that ``step_sites.call_recognition_sites`` called (``call=1``
+        on the ``recognition_site`` features).  IR pairs that lie
+        within the site array are shown in the window and are not
+        reported again.
+      * Inverton-like -- remaining IR pairs with at least one complete
+        pair within *inverton_hmm_distance* bp of an HMM-hit CDS.  This
+        category is a list of unverified candidates: IR pairs of this
+        quality are expected by chance near most genes.  If an uncalled
+        cluster of recognition sites overlaps the pairs, its sites are
+        listed for information.
 
-      * Shufflon-like -- the recognition sites of the cluster (at least
-        *min_sites* occurrences of a conserved core) are laid out as
-        contiguous invertible segments separated by back-to-back site
-        pairs, the R64 / TP114 organisation.  The exact conditions are
-        listed in :func:`_shufflon_evidence`.
+    A called locus that spans the first base of a circular contig is
+    written as one continuous window; the summary then has
+    ``window_start`` greater than ``window_end``.
 
-      * Inverton-like -- at least one complete IR pair within
-        *inverton_hmm_distance* bp of an HMM-hit CDS.  This category is
-        a list of unverified candidates: IR pairs of this quality are
-        expected by chance near most genes.
-
-    Windows matching neither category are skipped.
+    Args:
+        site_clusters: ``{cluster_id: row}`` from the cluster table of
+            ``call_recognition_sites`` (class, architecture and
+            evidence columns for the summary).
 
     Returns:
         ``(shufflon_windows, inverton_windows)`` -- each a list of
@@ -823,6 +779,8 @@ def extract_shufflon_windows(
     """
     ensure_dir(shufflon_output_dir)
     ensure_dir(inverton_output_dir)
+    site_clusters = site_clusters or {}
+
     input_prefix = os.path.splitext(os.path.basename(merged_gff))[0]
 
     ir_by_contig, cds_by_contig, hmm_by_contig, site_by_contig, sequences = (
@@ -839,190 +797,201 @@ def extract_shufflon_windows(
     inverton_windows: list[ShufflonWindow] = []
     window_counter = defaultdict(int)
 
-    for contig_id, ir_features in ir_by_contig.items():
-        ir_groups = _group_irs_by_cluster(ir_features, window_size)
-        contig_cds = cds_by_contig.get(contig_id, [])
-        contig_hmm = hmm_by_contig.get(contig_id, [])
+    def build(category, view, contig_id, v_sites, v_irs, v_cds, v_hmm, cluster_id=""):
+        """Write one window (view coordinates) and return its record (genome coordinates)."""
+        span_features = list(v_irs) + list(v_sites)
+        if not span_features:
+            return None
+        nearby_hmm = _find_nearby_hmm_hits(span_features, v_hmm, window_size)
+        intersecting_cds = find_intersecting_cds(span_features, v_cds)
+        if category == "inverton_like" and not intersecting_cds and not nearby_hmm:
+            return None
+
+        all_starts = [f.start for f in span_features + intersecting_cds + nearby_hmm]
+        all_ends = [f.end for f in span_features + intersecting_cds + nearby_hmm]
+        win_start = max(0, min(all_starts))
+        win_end = min(view.length, max(all_ends))
+        if win_start >= win_end:
+            return None
+        win_span = Feature(contig_id, ".", "window", win_start, win_end, "+", "")
+        intersecting_cds = [c for c in v_cds if win_span.overlaps(c)]
+
+        window_counter[contig_id] += 1
+        wnum = window_counter[contig_id]
+        safe_contig = _safe_name(contig_id)
+        seq_id = f"{input_prefix}_{safe_contig}_{wnum}"
+        window_id = f"{sample_id}_{contig_id}_w{wnum}" if sample_id else seq_id
+        output_dir = shufflon_output_dir if category == "shufflon_like" else inverton_output_dir
+        out_path = os.path.join(
+            output_dir, f"{input_prefix}_contig_{safe_contig}_window_{wnum}.gff",
+        )
+
+        info = site_clusters.get(cluster_id, {})
+        if category == "shufflon_like":
+            segments = _segments_from_sites(v_sites, min_segment_bp=site_junction_gap + 1)
+        else:
+            segments = _find_invertible_cassettes(v_irs)
+        core_motif = ""
+        if v_sites:
+            core_motif = _parse_gff_attributes(v_sites[0].attributes).get("core_motif", "")
+        architecture = str(info.get("site_architecture", "") or "")
+        if v_sites and not architecture:
+            architecture = classify_architecture(
+                [(f.start, f.end, f.strand) for f in v_sites],
+            ).text
+
+        genome_start = view.back(win_start)
+        genome_end = view.back(win_end - 1) + 1
+        wraps = genome_start >= genome_end
+
+        with open(out_path, "w") as fh:
+            fh.write("##gff-version 3\n")
+            fh.write(f"##sequence-region {seq_id} 1 {win_end - win_start}\n")
+            fh.write(
+                f"#shufflonfinder category={category} contig={contig_id} "
+                f"window_start={genome_start + 1} window_end={genome_end}"
+                f"{' wraps_origin=1' if wraps else ''}\n"
+            )
+            for ir in v_irs:
+                ir_source = ir.source if ir.source else "einverted"
+                fh.write(
+                    f"{seq_id}\t{ir_source}\tinverted_repeat\t"
+                    f"{ir.start - win_start + 1}\t{ir.end - win_start}\t.\t"
+                    f"{ir.strand}\t.\t{ir.attributes}\n"
+                )
+            for site in v_sites:
+                fh.write(
+                    f"{seq_id}\t{site.source}\trecognition_site\t"
+                    f"{site.start - win_start + 1}\t{site.end - win_start}\t.\t"
+                    f"{site.strand}\t.\t{site.attributes}\n"
+                )
+            for hmm in nearby_hmm:
+                fh.write(
+                    f"{seq_id}\tshufflonfinder\thmm_hit\t"
+                    f"{max(hmm.start, win_start) - win_start + 1}\t"
+                    f"{min(hmm.end, win_end) - win_start}\t.\t"
+                    f"{hmm.strand}\t.\t{hmm.attributes}\n"
+                )
+            for cds in intersecting_cds:
+                fh.write(
+                    f"{seq_id}\t{cds.source}\tCDS\t"
+                    f"{max(cds.start, win_start) - win_start + 1}\t"
+                    f"{min(cds.end, win_end) - win_start}\t.\t"
+                    f"{cds.strand}\t.\t{cds.attributes}\n"
+                )
+            for si, (seg_s, seg_e) in enumerate(segments, start=1):
+                fh.write(
+                    f"{seq_id}\tshufflonfinder\tinvertible_segment\t"
+                    f"{seg_s - win_start + 1}\t{seg_e - win_start}\t.\t.\t.\t"
+                    f"ID=invertible_segment_{si:03d};"
+                    f"Name=Invertible segment {si} ({seg_e - seg_s} bp)\n"
+                )
+            fh.write("##FASTA\n")
+            fh.write(f">{seq_id}\n{view.seq[win_start:win_end]}\n")
+
+        return ShufflonWindow(
+            sample_id=sample_id,
+            window_id=window_id,
+            contig=contig_id,
+            window_start=genome_start,
+            window_end=genome_end,
+            n_ir_pairs=len(_ir_pairs_from_features(v_irs)),
+            ir_features=[view.orig(f) for f in v_irs],
+            cds_features=[view.orig(f) for f in intersecting_cds],
+            hmm_hit_features=[view.orig(f) for f in nearby_hmm],
+            gff_path=out_path,
+            site_features=[view.orig(f) for f in v_sites],
+            segments=[(view.back(a), view.back(b - 1) + 1) for a, b in segments],
+            category=category,
+            core_motif=core_motif,
+            site_architecture=architecture,
+            shufflon_class=str(info.get("shufflon_class", "") or "") if category == "shufflon_like" else "",
+            window_length=win_end - win_start,
+            cluster_info=dict(info),
+        )
+
+    for contig_id in sorted(set(ir_by_contig) | set(site_by_contig)):
         seq = sequences.get(contig_id, "")
-        seq_len = len(seq)
         if not seq:
             logger.warning(
-                "Contig %s has IR features but no sequence in %s; skipping",
+                "Contig %s has IR or site features but no sequence in %s; skipping",
                 contig_id, merged_gff,
             )
             continue
+        ir_features = ir_by_contig.get(contig_id, [])
+        contig_cds = cds_by_contig.get(contig_id, [])
+        contig_hmm = hmm_by_contig.get(contig_id, [])
 
         sites_by_cluster: dict[str, list[Feature]] = defaultdict(list)
         for site in site_by_contig.get(contig_id, []):
             cid = _parse_gff_attributes(site.attributes).get("cluster_id", "")
             sites_by_cluster[cid].append(site)
+        called, uncalled = {}, {}
+        for cid, sites in sites_by_cluster.items():
+            sites.sort(key=_site_order)
+            is_called = _parse_gff_attributes(sites[0].attributes).get("call", "0") == "1"
+            (called if is_called else uncalled)[cid] = sites
 
-        for ir_group in ir_groups:
-            n_ir_pairs = len(_ir_pairs_from_features(ir_group))
-            if n_ir_pairs < 1:
-                continue
+        linear = _ContigView(seq)
+        pairs = _ir_pairs_from_features(ir_features)
+        absorbed: set[int] = set()
 
-            cluster_ids = {
-                _parse_gff_attributes(ir.attributes).get("cluster_id", "")
-                for ir in ir_group
-            } - {""}
-            group_sites = sorted(
-                (s for cid in cluster_ids for s in sites_by_cluster.get(cid, [])),
-                key=lambda f: f.start,
-            )
-            span_features = list(ir_group) + group_sites
-
-            # -- Classify --------------------------------------------------
-            nearby_hmm = _find_nearby_hmm_hits(span_features, contig_hmm, window_size)
-
-            evidence = _shufflon_evidence(
-                ir_group,
-                group_sites,
-                min_sites=min_sites,
-                site_junction_gap=site_junction_gap,
-                min_segment_bp=min_segment_bp,
-            )
-            architecture = _site_architecture(
-                group_sites, site_junction_gap, min_segment_bp,
-            )
-
-            if evidence:
-                category = "shufflon_like"
-                output_dir = shufflon_output_dir
-            elif _ir_near_hmm_hit(ir_group, contig_hmm, max_distance=inverton_hmm_distance):
-                category = "inverton_like"
-                output_dir = inverton_output_dir
+        # -- Shufflon-like: one window per called cluster of sites ----------
+        for cid, sites in sorted(called.items(), key=lambda kv: kv[1][0].start):
+            wraps = any(b.start < a.start for a, b in zip(sites, sites[1:]))
+            if wraps:
+                # put the cut in the middle of the part of the contig that
+                # the locus does not cover
+                locus_end = sites[-1].end % len(seq)
+                locus_start = sites[0].start
+                view = _ContigView(seq, (locus_end + locus_start) // 2)
             else:
-                logger.debug(
-                    "IR group on %s (%d pairs) matches neither shufflon nor inverton criteria, skipping",
-                    contig_id, n_ir_pairs,
-                )
+                view = linear
+            v_sites = [f for f in (view.fwd(x) for x in sites) if f is not None]
+            if not v_sites:
                 continue
-
-            # -- Build window ----------------------------------------------
-            intersecting_cds = find_intersecting_cds(span_features, contig_cds)
-
-            if not intersecting_cds and not nearby_hmm:
-                continue
-
-            window_counter[contig_id] += 1
-            wnum = window_counter[contig_id]
-
-            # Window bounds encompassing all feature types
-            all_starts = [f.start for f in span_features]
-            all_ends = [f.end for f in span_features]
-            for c in intersecting_cds:
-                all_starts.append(c.start)
-                all_ends.append(c.end)
-            for h in nearby_hmm:
-                all_starts.append(h.start)
-                all_ends.append(h.end)
-
-            win_start = max(0, min(all_starts))
-            win_end = min(seq_len, max(all_ends))
-
-            if win_start >= win_end:
-                continue
-
-            # Re-collect CDS within the (possibly expanded) window
-            win_span = Feature(contig_id, ".", "window", win_start, win_end, "+", "")
-            intersecting_cds = [c for c in contig_cds if win_span.overlaps(c)]
-
-            safe_contig = _safe_name(contig_id)
-            seq_id = f"{input_prefix}_{safe_contig}_{wnum}"
-            window_id = f"{sample_id}_{contig_id}_w{wnum}" if sample_id else seq_id
-            out_path = os.path.join(
-                output_dir,
-                f"{input_prefix}_contig_{safe_contig}_window_{wnum}.gff",
+            span_lo = min(f.start for f in v_sites)
+            span_hi = max(f.end for f in v_sites)
+            v_irs = []
+            for pair in pairs.values():
+                arms = [view.fwd(pair["for"]), view.fwd(pair["rev"])]
+                if None in arms:
+                    continue
+                if min(x.start for x in arms) >= span_lo - 50 and max(x.end for x in arms) <= span_hi + 50:
+                    v_irs.extend(arms)
+                    absorbed.update((id(pair["for"]), id(pair["rev"])))
+            win = build(
+                "shufflon_like", view, contig_id, v_sites, v_irs,
+                view.many(contig_cds), view.many(contig_hmm), cluster_id=cid,
             )
-
-            # Segments: delimited by recognition sites when the site-based
-            # rule made the call, otherwise by the IR pairs.
-            if evidence == "sites":
-                segments = _segments_from_sites(
-                    group_sites, min_segment_bp=site_junction_gap + 1,
-                )
-            else:
-                segments = _find_invertible_cassettes(ir_group)
-
-            core_motif = ""
-            if group_sites:
-                core_motif = _parse_gff_attributes(group_sites[0].attributes).get("core_motif", "")
-
-            # -- Write per-window GFF --------------------------------------
-            with open(out_path, "w") as fh:
-                fh.write("##gff-version 3\n")
-                fh.write(f"##sequence-region {seq_id} 1 {win_end - win_start}\n")
-                fh.write(
-                    f"#shufflonfinder category={category} contig={contig_id} "
-                    f"window_start={win_start + 1} window_end={win_end}\n"
-                )
-
-                for ir in ir_group:
-                    ir_source = ir.source if ir.source else "einverted"
-                    fh.write(
-                        f"{seq_id}\t{ir_source}\tinverted_repeat\t"
-                        f"{ir.start - win_start + 1}\t{ir.end - win_start}\t.\t"
-                        f"{ir.strand}\t.\t{ir.attributes}\n"
-                    )
-
-                for site in group_sites:
-                    fh.write(
-                        f"{seq_id}\t{site.source}\trecognition_site\t"
-                        f"{site.start - win_start + 1}\t{site.end - win_start}\t.\t"
-                        f"{site.strand}\t.\t{site.attributes}\n"
-                    )
-
-                for hmm in nearby_hmm:
-                    fh.write(
-                        f"{seq_id}\tshufflonfinder\thmm_hit\t"
-                        f"{hmm.start - win_start + 1}\t{hmm.end - win_start}\t.\t"
-                        f"{hmm.strand}\t.\t{hmm.attributes}\n"
-                    )
-
-                for cds in intersecting_cds:
-                    fh.write(
-                        f"{seq_id}\t{cds.source}\tCDS\t"
-                        f"{max(cds.start, win_start) - win_start + 1}\t"
-                        f"{min(cds.end, win_end) - win_start}\t.\t"
-                        f"{cds.strand}\t.\t{cds.attributes}\n"
-                    )
-
-                for si, (seg_s, seg_e) in enumerate(segments, start=1):
-                    local_s = seg_s - win_start + 1
-                    local_e = seg_e - win_start
-                    seg_len = seg_e - seg_s
-                    fh.write(
-                        f"{seq_id}\tshufflonfinder\tinvertible_segment\t"
-                        f"{local_s}\t{local_e}\t.\t.\t.\t"
-                        f"ID=invertible_segment_{si:03d};"
-                        f"Name=Invertible segment {si} ({seg_len} bp)\n"
-                    )
-
-                fh.write("##FASTA\n")
-                fh.write(f">{seq_id}\n{seq[win_start:win_end]}\n")
-
-            win = ShufflonWindow(
-                sample_id=sample_id,
-                window_id=window_id,
-                contig=contig_id,
-                window_start=win_start,
-                window_end=win_end,
-                n_ir_pairs=n_ir_pairs,
-                ir_features=list(ir_group),
-                cds_features=list(intersecting_cds),
-                hmm_hit_features=list(nearby_hmm),
-                gff_path=out_path,
-                site_features=list(group_sites),
-                segments=list(segments),
-                category=category,
-                core_motif=core_motif,
-                site_architecture=architecture,
-            )
-
-            if category == "shufflon_like":
+            if win is not None:
                 shufflon_windows.append(win)
-            else:
+
+        # -- Inverton-like: remaining IR pairs near a recombinase gene ------
+        remaining = [ir for ir in ir_features if id(ir) not in absorbed]
+        linear_cds, linear_hmm = linear.many(contig_cds), linear.many(contig_hmm)
+        for ir_group in _group_irs_by_cluster(remaining, window_size):
+            if len(_ir_pairs_from_features(ir_group)) < 1:
+                continue
+            if not _ir_near_hmm_hit(ir_group, contig_hmm, max_distance=inverton_hmm_distance):
+                logger.debug(
+                    "IR group on %s is not within %d bp of an HMM hit, skipping",
+                    contig_id, inverton_hmm_distance,
+                )
+                continue
+            g_lo = min(ir.start for ir in ir_group)
+            g_hi = max(ir.end for ir in ir_group)
+            overlapping = [
+                (cid, sites) for cid, sites in uncalled.items()
+                if min(f.start for f in sites) < g_hi and max(f.end for f in sites) > g_lo
+                and not any(b.start < a.start for a, b in zip(sites, sites[1:]))
+            ]
+            cid, group_sites = max(overlapping, key=lambda kv: len(kv[1]), default=("", []))
+            win = build(
+                "inverton_like", linear, contig_id, list(group_sites), list(ir_group),
+                linear_cds, linear_hmm, cluster_id=cid,
+            )
+            if win is not None:
                 inverton_windows.append(win)
 
     logger.info(
@@ -1087,7 +1056,9 @@ def shufflon_windows_to_tsv(
                 ir_coord_parts.append(f"{r.start + 1}-{r.end}")
         ir_coords_str = "; ".join(ir_coord_parts) if ir_coord_parts else ""
 
-        sites_sorted = sorted(win.site_features, key=lambda f: f.start)
+        sites_sorted = sorted(win.site_features, key=_site_order)
+        info = win.cluster_info or {}
+        wraps = win.window_start >= win.window_end
         site_coords_str = "; ".join(
             f"{sf.start + 1}-{sf.end}({sf.strand})" for sf in sites_sorted
         )
@@ -1112,13 +1083,21 @@ def shufflon_windows_to_tsv(
             "contig_original": (contig_names or {}).get(win.contig, win.contig),
             "window_start": win.window_start + 1,  # 1-based
             "window_end": win.window_end,
-            "window_length_bp": win.window_end - win.window_start,
+            "window_length_bp": win.window_length or (win.window_end - win.window_start),
+            "wraps_origin": wraps,
             "n_ir_pairs": win.n_ir_pairs,
             "ir_coords": ir_coords_str,
             "n_recognition_sites": len(sites_sorted),
             "recognition_site_coords": site_coords_str,
             "core_motif": win.core_motif,
             "site_architecture": win.site_architecture,
+            "shufflon_class": win.shufflon_class,
+            "site_family": info.get("site_family", ""),
+            "n_distinct_sites": info.get("n_distinct_sites", ""),
+            "chance_expectation": info.get("chance_expectation", ""),
+            "n_core_copies_elsewhere": info.get("n_core_copies_elsewhere", ""),
+            "recombinase_distance": info.get("recombinase_distance", ""),
+            "distance_to_contig_end": info.get("distance_to_contig_end", ""),
             "n_invertible_segments": len(win.segments),
             "invertible_segment_coords": segment_coords_str,
         }

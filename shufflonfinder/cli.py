@@ -2,10 +2,11 @@
 """
 shufflonfinder: Annotate shufflon structures in bacterial genomes.
 
-Searches proteins against a library of shufflon-associated HMM profiles,
-extracts flanking DNA (±5 kb by default) around each hit, detects inverted
-repeats in those flanking regions (via EMBOSS einverted), and merges all
-annotations into Prokka GFF files with windowed output.
+Searches proteins against a library of recombinase HMM profiles, extracts
+flanking DNA (±5 kb by default) around each hit, calls recognition sites
+(recurring exact cores arranged as a shufflon) and inverted repeats (EMBOSS
+einverted) in those regions, and merges all annotations into the annotation
+GFF with one output window per locus.
 
 Usage:
     # From raw genome FASTAs (runs Prokka first):
@@ -57,15 +58,16 @@ from .step_phava import (
     combine_ir_tables,
     filter_ir_table,
     filter_irs_in_hmm_hits,
-    filter_shufflon_candidates,
-    refine_sfx_sites,
+    cluster_ir_pairs,
 )
+from .step_sites import call_recognition_sites, SITE_COLUMNS, CLUSTER_COLUMNS
 from .step_gff import (
     hmm_hits_to_gff,
     ir_to_gff,
     merge_gff_into_prokka,
     extract_shufflon_windows,
     shufflon_windows_to_tsv,
+    parse_rna_genes_from_gff,
 )
 from .step_clinker import generate_shufflon_plots
 from .step_kofamscan import run_ir_cds_kofamscan
@@ -142,10 +144,9 @@ def parse_args(argv=None):
     )
     p.add_argument(
         "--max-ir-arm-length", type=int, default=35,
-        help="Maximum IR arm length in bp to keep. Shufflon sfx recognition "
-             "sites are typically 19 bp; longer arms usually come from "
-             "transposon or IS-element IRs, or from einverted extending "
-             "across two abutting sites (default: 35).",
+        help="Maximum IR arm length in bp to keep. Longer arms usually "
+             "come from transposon or IS-element IRs, or from einverted "
+             "extending across two abutting sites (default: 35).",
     )
     p.add_argument(
         "--min-ir-identity", type=float, default=85.0,
@@ -157,37 +158,73 @@ def parse_args(argv=None):
              "(default: 85.0).",
     )
     p.add_argument(
-        "--min-ir-pairs", type=int, default=2,
-        help="Minimum number of IR pairs per cluster to seed a shufflon "
-             "candidate. Two pairs sharing a core motif are enough to "
-             "call recognition sites; the shufflon-like call itself "
-             "requires --min-sites recognition sites (default: 2).",
-    )
-    p.add_argument(
         "--min-sites", type=int, default=3,
-        help="Minimum number of recognition sites sharing a conserved "
-             "core for a cluster to be classified as shufflon-like "
+        help="Minimum number of distinct recognition sites sharing a "
+             "conserved core for a locus to be called shufflon-like "
              "(default: 3).",
     )
     p.add_argument(
         "--min-core-length", type=int, default=10,
-        help="Minimum length (bp) of the conserved core motif shared by "
-             "IR pairs in a cluster (default: 10).",
+        help="Minimum length (bp) of the exact core shared by the "
+             "recognition sites of a locus (default: 10).",
+    )
+    p.add_argument(
+        "--max-segment-length", type=int, default=2500,
+        help="Maximum distance (bp) between consecutive recognition "
+             "sites of one locus. In 4,190 segments of Rci-type shufflons "
+             "99%% are shorter than 1 kb and the longest is 2.4 kb "
+             "(default: 2500).",
+    )
+    p.add_argument(
+        "--max-chance", type=float, default=1e-4,
+        help="Maximum chance expectation of a site cluster: the expected "
+             "number of motifs of the same length with as many copies in a "
+             "5-kb window of random DNA of the same base composition. "
+             "Three copies need a core of about 13 bp, four copies about "
+             "11 bp (default: 1e-4).",
+    )
+    p.add_argument(
+        "--max-recombinase-distance", type=int, default=1000,
+        help="Maximum distance (bp) between the outermost recognition "
+             "site of a locus and the recombinase gene beside it. In "
+             "Rci-type shufflons of sequenced plasmids the gene is usually "
+             "within 200 bp (median 51) and in a few cases up to 1 kb away "
+             "(default: 1000).",
+    )
+    p.add_argument(
+        "--novel-cores", action="store_true",
+        help="Also call loci whose core is not of a known recognition-site "
+             "family (Rci sfx sites), when they have at least four distinct "
+             "sites. These calls are candidates: in plasmids chosen at "
+             "random most of them were replication iterons, partition "
+             "sites or ends of mobile elements, and a minority were "
+             "invertase systems of phage tail-fibre genes.",
+    )
+    p.add_argument(
+        "--circular", action="store_true",
+        help="Treat every input sequence as a circular replicon when "
+             "calling recognition sites, so that a shufflon spanning the "
+             "first base of a plasmid or chromosome sequence, or lying "
+             "across it from its recombinase gene, is found. Use for "
+             "complete replicons only.",
+    )
+    p.add_argument(
+        "--min-ir-pairs", type=int, default=2,
+        help="Minimum number of IR pairs for a group of nearby pairs to "
+             "be reported together as one cluster. Affects only how "
+             "inverted-repeat pairs are grouped into inverton-like "
+             "windows (default: 2).",
     )
     p.add_argument(
         "--cluster-distance", type=int, default=1000,
         help="Maximum gap (bp) between adjacent IR pairs for chaining "
-             "into one cluster during shufflon candidate filtering. "
-             "Tighter than --window-size to isolate the dense shufflon "
-             "core from neighboring transposon or IS-element repeats "
-             "(default: 1000).",
+             "into one cluster. Affects only the grouping of "
+             "inverted-repeat pairs (default: 1000).",
     )
     p.add_argument(
         "--min-ir-density", type=float, default=1.0,
-        help="Minimum IR pairs per kilobase within a cluster to qualify "
-             "as a shufflon candidate. einverted typically detects 3-5 "
-             "of the pairwise sfx combinations in a shufflon spanning "
-             "~2 kb, giving densities of 1.5-2.5 pairs/kb (default: 1.0).",
+        help="Minimum IR pairs per kilobase within a cluster. Affects "
+             "only the grouping of inverted-repeat pairs (default: 1.0).",
     )
     p.add_argument(
         "--skip-prokka", action="store_true",
@@ -473,62 +510,91 @@ def main(argv=None):
     all_flanking_flat = [r for r in all_flanking_flat if r.sample_id not in failed]
     ir_df = pd.concat(ir_dfs, ignore_index=True) if ir_dfs else pd.DataFrame()
 
-    # Apply IR quality filters (arm length / identity).
-    # Pairs whose arms exceed --max-ir-arm-length are not reported, but
-    # pairs up to three times that length are kept as "seed-only": an
-    # arm spanning two abutting recognition sites (2 x site + junction)
-    # still carries the core motif and can seed a candidate cluster.
+    # Apply IR quality filters (arm length / identity)
     if not ir_df.empty:
         ir_df = filter_ir_table(
             ir_df,
             min_arm_length=args.min_ir_arm_length,
-            max_arm_length=0,
+            max_arm_length=args.max_ir_arm_length,
             min_identity=args.min_ir_identity,
         )
-    if not ir_df.empty:
-        longest_arm = pd.concat(
-            [ir_df["LeftIRStop"] - ir_df["LeftIRStart"],
-             ir_df["RightIRStop"] - ir_df["RightIRStart"]], axis=1,
-        ).max(axis=1)
-        if args.max_ir_arm_length > 0:
-            ir_df = ir_df.loc[longest_arm <= 3 * args.max_ir_arm_length].copy()
-            ir_df["seed_only"] = (longest_arm > args.max_ir_arm_length).loc[ir_df.index]
-        else:
-            ir_df = ir_df.copy()
-            ir_df["seed_only"] = False
-        n_seed = int(ir_df["seed_only"].sum())
-        logger.info(
-            "Arm-length filter (<= %d bp): %d IRs reportable, %d long-arm IRs "
-            "kept as cluster seeds only",
-            args.max_ir_arm_length, len(ir_df) - n_seed, n_seed,
-        )
-        # Write filtered (reportable) table per sample
-        reportable = ir_df.loc[~ir_df["seed_only"]].drop(columns=["seed_only"])
-        for sample_id, group in reportable.groupby("sample_id"):
+        for sample_id, group in ir_df.groupby("sample_id"):
             filtered_path = os.path.join(sdirs[sample_id]["ir"], "IRs_filtered.tsv")
             group.to_csv(filtered_path, sep="\t", index=False)
-        logger.info("Filtered IR table: %d records", len(reportable))
+        logger.info("Filtered IR table: %d records", len(ir_df))
 
     # Remove IRs whose arms fall inside a recombinase CDS
     if not ir_df.empty:
         ir_df = filter_irs_in_hmm_hits(ir_df, all_flanking_flat)
 
     # ==================================================================
-    # Step 5: Shufflon candidate filtering (density + core motif)
+    # Step 5: Recognition sites and shufflon-like loci; IR clusters
     # ==================================================================
     logger.info("=" * 60)
-    logger.info("STEP 5: Shufflon candidate filtering")
+    logger.info("STEP 5: Recognition sites and shufflon-like loci")
     logger.info("=" * 60)
 
-    # Keep a copy of all quality-filtered IRs before the shufflon
-    # candidate filter.  IRs that don't pass are still candidates for
-    # inverton-like classification in step 7.
-    if not ir_df.empty and "seed_only" in ir_df.columns:
-        quality_ir_df = ir_df.loc[~ir_df["seed_only"]].drop(columns=["seed_only"]).copy()
-    else:
-        quality_ir_df = ir_df.copy() if not ir_df.empty else ir_df
+    # Annotated RNA genes: recurring motifs inside them are not sites
+    rna_genes: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    for sample in samples:
+        for contig, intervals in parse_rna_genes_from_gff(sample.gff_path).items():
+            rna_genes[(sample.sample_id, contig)] = intervals
 
-    ir_df = filter_shufflon_candidates(
+    site_frames, cluster_frames = [], []
+    regions_by_sample: dict[str, list] = defaultdict(list)
+    for region in all_flanking_flat:
+        regions_by_sample[region.sample_id].append(region)
+    for sample in samples:
+        sample_regions = regions_by_sample.get(sample.sample_id, [])
+        if not sample_regions:
+            continue
+        try:
+            s_df, c_df = call_recognition_sites(
+                sample_regions,
+                sample_sequences,
+                min_core=args.min_core_length,
+                min_sites=args.min_sites,
+                max_segment=args.max_segment_length,
+                max_chance=args.max_chance,
+                max_recombinase_distance=args.max_recombinase_distance,
+                masked=rna_genes,
+                circular=args.circular,
+                flank_bp=args.flank_bp,
+                novel_cores=args.novel_cores,
+            )
+        except Exception as exc:  # noqa: BLE001
+            mark_failed(sample.sample_id, "recognition_sites", exc)
+            continue
+        site_frames.append(s_df)
+        cluster_frames.append(c_df)
+    samples = [s for s in samples if s.sample_id not in failed]
+    all_flanking_flat = [r for r in all_flanking_flat if r.sample_id not in failed]
+    if not ir_df.empty:
+        ir_df = ir_df[~ir_df["sample_id"].isin(failed)].copy()
+    sites_df = pd.concat([f for f in site_frames if not f.empty], ignore_index=True) \
+        if any(not f.empty for f in site_frames) else pd.DataFrame(columns=SITE_COLUMNS)
+    clusters_df = pd.concat([f for f in cluster_frames if not f.empty], ignore_index=True) \
+        if any(not f.empty for f in cluster_frames) else pd.DataFrame(columns=CLUSTER_COLUMNS)
+    sites_df["call"] = sites_df["call"].astype(bool)
+    clusters_df["call"] = clusters_df["call"].astype(bool)
+    for sample_id, group in sites_df.groupby("sample_id"):
+        sites_path = os.path.join(sdirs[sample_id]["shufflon"], "recognition_sites.tsv")
+        group.to_csv(sites_path, sep="\t", index=False)
+    for sample_id, group in clusters_df.groupby("sample_id"):
+        clusters_path = os.path.join(sdirs[sample_id]["shufflon"], "site_clusters.tsv")
+        group.to_csv(clusters_path, sep="\t", index=False)
+    site_cluster_info = {row["cluster_id"]: row for row in clusters_df.to_dict("records")}
+    n_called = int(clusters_df["call"].sum())
+    logger.info(
+        "Recognition sites: %d in %d cluster(s); %d shufflon-like locus/loci",
+        len(sites_df), len(clusters_df), n_called,
+    )
+
+    # Keep a copy of all quality-filtered IRs before clustering: pairs
+    # outside dense clusters are still inverton-like candidates.
+    quality_ir_df = ir_df.copy() if not ir_df.empty else ir_df
+
+    ir_df = cluster_ir_pairs(
         ir_df,
         samples,
         cluster_distance=args.cluster_distance,
@@ -537,9 +603,8 @@ def main(argv=None):
         window_size=args.window_size,
     )
 
-    # Spans of the candidate clusters (before motif refinement removes
-    # extended pairs), used below to keep discarded pairs of a cluster
-    # from re-appearing as separate inverton candidates.
+    # Spans of the dense clusters, used below to keep nested pairs that
+    # were removed from a cluster from re-appearing as separate windows.
     cluster_spans: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
     if not ir_df.empty and "cluster_id" in ir_df.columns:
         for _cid, grp in ir_df.groupby("cluster_id"):
@@ -549,29 +614,16 @@ def main(argv=None):
                 int(grp[["LeftIRStop", "RightIRStop"]].max().max()),
             ))
 
-    # Motif-based refinement: recognition sites from the conserved core
-    ir_df, sites_df = refine_sfx_sites(
-        ir_df, sample_sequences, min_core=args.min_core_length,
-    )
-
-    # Write candidate IRs and recognition sites per sample
     if not ir_df.empty:
         for sample_id, group in ir_df.groupby("sample_id"):
-            cand_path = os.path.join(sdirs[sample_id]["shufflon"], "IRs_shufflon_candidates.tsv")
+            cand_path = os.path.join(sdirs[sample_id]["shufflon"], "IR_clusters.tsv")
             group.to_csv(cand_path, sep="\t", index=False)
-    if not sites_df.empty:
-        for sample_id, group in sites_df.groupby("sample_id"):
-            sites_path = os.path.join(sdirs[sample_id]["shufflon"], "recognition_sites.tsv")
-            group.to_csv(sites_path, sep="\t", index=False)
-    logger.info("Shufflon candidate IRs: %d records", len(ir_df))
-    logger.info("Recognition sites: %d records", len(sites_df))
+    logger.info("IR pairs in dense clusters: %d records", len(ir_df))
 
-    # Inverton candidates: quality-filtered IRs NOT in candidate clusters.
-    # These lack a cluster_id in the GFF, so extract_shufflon_windows
-    # will group them by proximity and apply inverton-specific criteria.
-    # Pairs that were dropped from a candidate cluster (nested or
-    # extended pairs) lie inside that cluster's span and are excluded, so
-    # that one locus is not reported twice.
+    # IR pairs outside dense clusters lack a cluster_id in the GFF, so
+    # extract_shufflon_windows groups them by proximity.  Nested pairs
+    # that were removed from a dense cluster lie inside its span and are
+    # excluded, so that one locus is not reported twice.
     shufflon_ir_df = ir_df
     if quality_ir_df.empty:
         inverton_ir_df = pd.DataFrame()
@@ -598,9 +650,9 @@ def main(argv=None):
         inverton_mask = quality_ir_df.apply(_is_inverton_candidate, axis=1)
         inverton_ir_df = quality_ir_df[inverton_mask].copy()
 
-    logger.info("Inverton candidate IRs: %d records", len(inverton_ir_df))
+    logger.info("IR pairs outside dense clusters: %d records", len(inverton_ir_df))
 
-    # Combined IR DataFrame for GFF generation (candidate-cluster IRs
+    # Combined IR DataFrame for GFF generation (IRs of dense clusters
     # carry cluster_id; the others do not -- this distinction drives the
     # grouping logic in extract_shufflon_windows).
     frames = [df for df in (shufflon_ir_df, inverton_ir_df) if not df.empty]
@@ -660,7 +712,7 @@ def main(argv=None):
             sd["inverton_gffs"],
             sample_id=sample.sample_id,
             window_size=args.window_size,
-            min_sites=args.min_sites,
+            site_clusters=site_cluster_info,
         )
         all_shufflon_windows.extend(shuf_wins)
         all_inverton_windows.extend(inv_wins)
@@ -747,9 +799,8 @@ def main(argv=None):
     logger.info("HMM profiles searched: %d", len(profiles))
     logger.info("HMM hits (filtered):   %d", len(hmm_hits_df))
     logger.info("Flanking regions:      %d", len(all_flanking_flat))
-    logger.info("Shufflon candidate IRs:%d", len(shufflon_ir_df))
+    logger.info("Inverted-repeat pairs: %d", len(combined_ir_df))
     logger.info("Recognition sites:     %d", len(sites_df))
-    logger.info("Inverton candidate IRs:%d", len(inverton_ir_df))
     logger.info("Shufflon-like windows: %d", len(all_shufflon_windows))
     logger.info("Inverton-like windows: %d", len(all_inverton_windows))
     logger.info("Results in:            %s", outdir)

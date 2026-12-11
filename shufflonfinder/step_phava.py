@@ -17,8 +17,6 @@ happens only when GFF files are written (see ``step_gff``).
 import logging
 import os
 import re
-import statistics
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -859,14 +857,7 @@ def _remove_nested_pairs(
     if len(cluster_idx) <= 1:
         return cluster_idx
 
-    # Seed-only pairs (arms longer than the reporting limit) take no part
-    # in the nesting test: they are never reported, so they must neither
-    # be removed here nor cause a reportable pair to be removed.
-    seed_only = set()
-    if "seed_only" in ir_df.columns:
-        seed_only = {idx for idx in cluster_idx if bool(ir_df.loc[idx, "seed_only"])}
-    regular = [idx for idx in cluster_idx if idx not in seed_only]
-
+    regular = list(cluster_idx)
     spans = {idx: _ir_span(ir_df.loc[idx]) for idx in regular}
     nested = set()
 
@@ -889,7 +880,7 @@ def _remove_nested_pairs(
     return [idx for idx in cluster_idx if idx not in nested]
 
 
-def filter_shufflon_candidates(
+def cluster_ir_pairs(
     ir_df: pd.DataFrame,
     samples: list[Sample],
     cluster_distance: int = 1000,
@@ -897,46 +888,37 @@ def filter_shufflon_candidates(
     min_ir_density: float = 1.0,
     window_size: int = 3000,
 ) -> pd.DataFrame:
-    """Filter IRs to keep only dense, shufflon-like clusters.
+    """Group nearby IR pairs into dense clusters.
 
-    For each cluster the pipeline:
-      1. Removes nested IR pairs (pairs whose span falls entirely
-         within another pair's span).
-      2. Requires at least ``min_ir_pairs`` remaining pairs.
-      3. Requires a density of at least ``min_ir_density`` pairs/kb.
+    For each group of IR pairs chained by ``cluster_distance`` the
+    function
 
-    Every IR in the input already comes from the flanking region of a
-    recombinase HMM hit (within ±flank_bp of the gene), so proximity to a
-    recombinase is guaranteed by construction.  The count and density
-    requirements are sufficient to distinguish real shufflon recognition
-    site clusters from sparse transposon or IS-element IRs.
+      1. removes nested IR pairs (pairs whose span falls entirely
+         within another pair's span);
+      2. requires at least ``min_ir_pairs`` remaining pairs;
+      3. requires a density of at least ``min_ir_density`` pairs/kb.
 
-    Note: CDS overlap is intentionally NOT required.  Shufflon cassettes
-    contain partial genes (truncated C-terminal segments) that Prodigal
-    often does not predict, so a CDS overlap test would reject genuine
-    shufflons.
-
-    Passing this filter only makes a cluster a *candidate*.  IR pairs
-    meeting the default arm-length / identity filters occur by chance
-    at a rate of roughly 3 per 10 kb in bacterial DNA, so pair count and
-    density alone are weak evidence; the decisive evidence is a
-    conserved core shared between pairs (see ``refine_sfx_sites``) and
-    the site organisation tested in ``step_gff``.
+    Pairs of a group that meets these conditions receive a common
+    ``cluster_id`` and are later reported together in one window.  The
+    clusters play no part in the shufflon-like call, which is made from
+    recognition sites (``step_sites``): IR pairs that pass the default
+    arm-length / identity filters occur about 4.0 times per 10 kb of
+    *E. coli* K-12 DNA and about 2.9 times per 10 kb of the same DNA
+    after dinucleotide shuffling, so their number and density are weak
+    evidence.
 
     Args:
         ir_df: Remapped IR DataFrame (genome-absolute coordinates).
         samples: List of all Sample objects.
         cluster_distance: Maximum gap (bp) between IR pairs for chaining
-            into one cluster.  Default 1000 (tighter than the window
-            extraction distance, to isolate the dense shufflon core).
+            into one cluster.
         min_ir_pairs: Minimum number of IR pairs per cluster.
         min_ir_density: Minimum IR pairs per kilobase of cluster span.
-        window_size: Passed through for compatibility but NOT used for
-            clustering; use ``cluster_distance`` instead.
+        window_size: Accepted for compatibility; not used.
 
     Returns:
-        Filtered DataFrame containing only IRs from qualifying clusters,
-        plus a new ``cluster_id`` column.
+        DataFrame containing only IRs from qualifying clusters, plus a
+        ``cluster_id`` column.
     """
     if ir_df.empty:
         return ir_df
@@ -980,7 +962,7 @@ def filter_shufflon_candidates(
         logger.info("Removed %d nested IR pair(s) across all clusters", n_nested_total)
 
     if not keep_indices:
-        logger.warning("No IR clusters met the shufflon candidate criteria")
+        logger.info("No dense IR clusters")
         return pd.DataFrame(columns=list(ir_df.columns) + ["cluster_id"])
 
     result = ir_df.loc[keep_indices].copy()
@@ -989,465 +971,9 @@ def filter_shufflon_candidates(
     removed = before - len(result)
     n_clusters = result["cluster_id"].nunique()
     logger.info(
-        "Shufflon candidate filter: %d -> %d IRs in %d cluster(s) "
+        "IR clustering: %d -> %d IRs in %d dense cluster(s) "
         "(removed %d IRs: %d nested + %d from sparse/small regions)",
         before, len(result), n_clusters, removed,
         n_nested_total, removed - n_nested_total,
     )
     return result
-
-
-# ---------------------------------------------------------------------------
-# Motif-based refinement: recognition sites from a conserved core
-# ---------------------------------------------------------------------------
-
-SITE_COLUMNS = [
-    "sample_id", "IR_Chr", "cluster_id",
-    "SiteStart", "SiteStop", "Strand", "SiteSequence",
-    "core_motif", "n_supporting_pairs", "in_einverted_arm",
-]
-
-_COMPLEMENT = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
-
-
-def _reverse_complement(seq: str) -> str:
-    """Return the reverse complement of a DNA sequence."""
-    return seq[::-1].translate(_COMPLEMENT)
-
-
-def _canonical(kmer: str) -> str:
-    """Strand-independent representation of a k-mer."""
-    rc = _reverse_complement(kmer)
-    return kmer if kmer <= rc else rc
-
-
-def _derive_core_motif(
-    arm_pairs: list[tuple[str, str]],
-    min_core: int = 10,
-    min_support: int = 2,
-) -> tuple[str, int]:
-    """Derive the conserved core shared by the arms of several IR pairs.
-
-    All recognition sites of one site-specific recombinase share a
-    conserved core (``GTGCCAATCCGGT`` for the Rci sfx sites of R64 and
-    TP114).  einverted reports each site only as part of a pairwise
-    alignment, so the arms are extended, truncated or shifted relative
-    to the site itself, and the left arm of a pair can lie on either
-    strand of the site.  The core is therefore searched for in a
-    strand-independent way:
-
-    1. For every pair, collect the k-mers present in *both* arms (the
-       right arm is reverse-complemented first) and reduce each to its
-       canonical (strand-independent) form.
-    2. At ``k = min_core`` find the highest number of pairs supporting
-       any k-mer.  This support must be at least ``min_support``.
-    3. Extend k while a k-mer with that same support still exists; the
-       longest such k-mer is the core.
-
-    Maximising support before length keeps the core general (a longer
-    k-mer shared by only some pairs would miss the other sites) and
-    tolerates unrelated IR pairs that happen to fall in the cluster.
-
-    Args:
-        arm_pairs: ``(left_arm, right_arm)`` sequences as read on the
-            forward strand.
-        min_core: Minimum core length.
-        min_support: Minimum number of pairs that must contain the core
-            in both arms.
-
-    Returns:
-        ``(core, support)``; ``("", 0)`` when no core qualifies.  The
-        core is returned in canonical orientation (the caller decides
-        the reported orientation).
-    """
-    norm = []
-    for left, right in arm_pairs:
-        a = str(left).upper()
-        b = _reverse_complement(str(right)).upper()
-        if a and b:
-            norm.append((a, b))
-    if len(norm) < min_support:
-        return "", 0
-
-    max_len = max(min(len(a), len(b)) for a, b in norm)
-    if max_len < min_core:
-        return "", 0
-
-    def support_table(k: int) -> Counter:
-        counts: Counter = Counter()
-        for a, b in norm:
-            if min(len(a), len(b)) < k:
-                continue
-            kmers_b = {b[i:i + k] for i in range(len(b) - k + 1)}
-            shared = {a[i:i + k] for i in range(len(a) - k + 1)} & kmers_b
-            counts.update({
-                _canonical(x) for x in shared
-                if set(x) <= set("ACGT") and len(set(x)) >= 3
-            })
-        return counts
-
-    table = support_table(min_core)
-    if not table:
-        return "", 0
-    top = max(table.values())
-    if top < min_support:
-        return "", 0
-
-    core = sorted(x for x, v in table.items() if v == top)[0]
-    for k in range(min_core + 1, max_len + 1):
-        table = support_table(k)
-        candidates = sorted(x for x, v in table.items() if v == top)
-        if not candidates:
-            break
-        core = candidates[0]
-    return core, top
-
-
-def _find_core_occurrences(
-    seq: str,
-    core: str,
-    region_start: int,
-    region_end: int,
-) -> list[tuple[int, int, str]]:
-    """Find every exact occurrence of ``core`` (both strands) in a region.
-
-    Returns a list of ``(start, end, strand)`` sorted by start, in
-    0-based half-open coordinates of ``seq``.  Occurrences of a
-    palindromic core get strand ``"."``, as do sites in which a forward
-    and a reverse occurrence overlap by at least half the core (a
-    palindromic site).  Overlapping occurrences on the same strand are
-    collapsed to the first one.
-    """
-    region = seq[region_start:region_end].upper()
-    core = core.upper()
-    rc = _reverse_complement(core)
-    palindromic = rc == core
-
-    hits = []
-    for motif, strand in ((core, "." if palindromic else "+"), (rc, "-")):
-        last_end = -1
-        pos = region.find(motif)
-        while pos != -1:
-            if pos >= last_end:
-                hits.append((region_start + pos, region_start + pos + len(motif), strand))
-                last_end = pos + len(motif)
-            pos = region.find(motif, pos + 1)
-        if palindromic:
-            break
-
-    # A site that is itself (nearly) palindromic contains the core on both
-    # strands, offset by a few bases.  Report it once, without orientation.
-    merged: list[tuple[int, int, str]] = []
-    for hit in sorted(hits):
-        if merged:
-            prev = merged[-1]
-            overlap = min(prev[1], hit[1]) - max(prev[0], hit[0])
-            if hit[2] != prev[2] and overlap * 2 >= len(core):
-                merged[-1] = (prev[0], max(prev[1], hit[1]), ".")
-                continue
-        merged.append(hit)
-    return merged
-
-
-def _maximise_site_count(
-    seq: str,
-    core: str,
-    region_start: int,
-    region_end: int,
-    min_core: int,
-) -> str:
-    """Trim the core to the longest sub-motif shared by the most sites.
-
-    The core derived from the IR pairs can be longer than the motif that
-    is truly common to all sites: if the few pairs einverted happened to
-    report share extra bases, sites that differ there would be missed
-    (in R621a the three reported pairs share 15 bp, but only 13 bp are
-    common to all seven sites).  Every substring of the core of at
-    least ``min_core`` bp is therefore tested, and the one with the
-    most occurrences in the region is kept; ties go to the longest,
-    then the leftmost.  An exact match of >= 10 bp is not expected by
-    chance within a few kb, so additional occurrences of a shorter
-    sub-motif are additional sites.
-    """
-    best = (len(_find_core_occurrences(seq, core, region_start, region_end)), len(core), 0, core)
-    for length in range(len(core) - 1, min_core - 1, -1):
-        for offset in range(len(core) - length + 1):
-            sub = core[offset:offset + length]
-            if len(set(sub)) < 3:
-                continue
-            n = len(_find_core_occurrences(seq, sub, region_start, region_end))
-            cand = (n, length, -offset, sub)
-            if cand[:3] > best[:3]:
-                best = cand
-    return best[3]
-
-
-def _extended_pair_indices(cluster: pd.DataFrame, ratio: float = 1.4) -> set:
-    """Identify IR pairs whose arms bridge two adjacent recognition sites.
-
-    einverted sometimes aligns a stretch covering two abutting sites as
-    one long arm.  A pair is flagged when BOTH arms exceed ``ratio`` x
-    the median arm length of the cluster.  At least three pairs are
-    needed for the median to be meaningful.
-    """
-    if len(cluster) < 3:
-        return set()
-    lens = []
-    for _, row in cluster.iterrows():
-        lens.append(int(row["LeftIRStop"]) - int(row["LeftIRStart"]))
-        lens.append(int(row["RightIRStop"]) - int(row["RightIRStart"]))
-    median_arm = statistics.median(lens) if lens else 0
-    if median_arm <= 0:
-        return set()
-    extended = set()
-    for idx, row in cluster.iterrows():
-        l_len = int(row["LeftIRStop"]) - int(row["LeftIRStart"])
-        r_len = int(row["RightIRStop"]) - int(row["RightIRStart"])
-        if l_len > median_arm * ratio and r_len > median_arm * ratio:
-            extended.add(idx)
-    return extended
-
-
-def refine_sfx_sites(
-    ir_df: pd.DataFrame,
-    sequences: dict[str, dict[str, str]],
-    search_margin: int = 1000,
-    min_core: int = 10,
-    min_support: int = 2,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Call recognition sites in each candidate cluster from a conserved core.
-
-    einverted finds *pairs* of sequences that are reverse complements of
-    each other.  The recognition sites of a shufflon are not naturally a
-    set of pairs: every site shares a conserved core with every other
-    site, but pairwise alignments (i) extend into flanking sequence that
-    happens to match, (ii) stop early where the variable part of two
-    sites differs, (iii) bridge two abutting sites, and (iv) miss sites
-    whose best partner was already used.  This function therefore:
-
-    1. Derives the conserved core from the arms of the IR pairs in each
-       cluster (see ``_derive_core_motif``).
-    2. Reports every exact occurrence of the core within the cluster
-       span +/- ``search_margin`` as one recognition site with a strand
-       (the span is extended to each newly found site and searched
-       again until no further site is found).
-       The core is oriented so that it reads 5'->3' on the forward
-       strand at the leftmost site, i.e. the outermost site points into
-       the invertible region (the orientation of the 19-bp repeats in
-       the R64 and TP114 annotations).
-    3. Trims the core to the longest sub-motif shared by the largest
-       number of sites (see ``_maximise_site_count``).
-    4. Removes "extended" IR pairs (einverted artefacts whose arms
-       bridge two neighbouring sites) and seed-only pairs (column
-       ``seed_only``: arms longer than the reporting limit, kept only
-       to seed clustering and core derivation) from the IR table.
-
-    The reported site interval is the conserved core itself.  The full
-    functional site is longer (the R64 sfx site is 31 bp: a 7-bp spacer
-    flanked by 12-bp arms, of which the 19 bp starting at the core are
-    conserved), but only the invariant core can be delimited from
-    sequence alone.
-
-    Args:
-        ir_df: Shufflon candidate IR DataFrame (with ``cluster_id``).
-        sequences: ``{sample_id: {contig_id: sequence}}``.  Keyed by
-            sample first because contig names are not unique across
-            samples.
-        search_margin: Extra bp searched beyond the outermost IR arm or
-            site on each side.  Must exceed the longest segment
-            (segments of the shufflons examined are 314-721 bp).
-        min_core: Minimum core length (bp).  An exact 10-mer is
-            expected by chance about once per 500 kb per strand.
-        min_support: Minimum number of IR pairs that must contain the
-            core in both arms.
-
-    Returns:
-        ``(ir_df, sites_df)``: the IR table without extended pairs, and
-        a table of recognition sites (columns ``SITE_COLUMNS``; 0-based
-        half-open coordinates).
-    """
-    empty_sites = pd.DataFrame(columns=SITE_COLUMNS)
-    if ir_df.empty or "cluster_id" not in ir_df.columns:
-        return ir_df, empty_sites
-
-    site_rows = []
-    all_extended: set = set()
-    # (sample, contig, canonical core) -> [(cluster_id, set of site intervals)]
-    resolved: dict[tuple[str, str, str], list[tuple[str, set]]] = {}
-    merged_into: dict[str, str] = {}
-
-    for cluster_id, cluster in ir_df.groupby("cluster_id", sort=False):
-        sample_id = cluster["sample_id"].iloc[0]
-        contig = cluster["IR_Chr"].iloc[0]
-        seq = sequences.get(sample_id, {}).get(contig, "")
-        if not seq:
-            logger.warning(
-                "Cluster %s: no sequence for contig '%s' of sample '%s'; "
-                "skipping motif refinement", cluster_id, contig, sample_id,
-            )
-            continue
-
-        # Consistency check: the arm sequences stored in the IR table
-        # must match the sequence we are about to scan.  A mismatch
-        # means the coordinates and the sequence come from different
-        # sources (e.g. a contig-name collision).
-        first = cluster.iloc[0]
-        expected = str(first["LeftIRSequence"]).upper()
-        observed = seq[int(first["LeftIRStart"]):int(first["LeftIRStop"])].upper()
-        if expected != observed:
-            raise ValueError(
-                f"Cluster {cluster_id}: IR arm sequence does not match contig "
-                f"'{contig}' of sample '{sample_id}' at {int(first['LeftIRStart']) + 1}-"
-                f"{int(first['LeftIRStop'])}. Coordinates and sequence are out of sync."
-            )
-
-        if "seed_only" in cluster.columns:
-            reported = cluster[~cluster["seed_only"].astype(bool)]
-        else:
-            reported = cluster
-
-        extended = _extended_pair_indices(reported)
-        if extended:
-            logger.info(
-                "Cluster %s: %d extended IR pair(s) bridging adjacent sites "
-                "will be removed", cluster_id, len(extended),
-            )
-            all_extended |= extended
-
-        # The core is derived from every pair in the cluster, including
-        # seed-only and extended pairs: their arms still contain it.
-        arm_pairs = [
-            (str(row["LeftIRSequence"]), str(row["RightIRSequence"]))
-            for _, row in cluster.iterrows()
-        ]
-        core, support = _derive_core_motif(
-            arm_pairs, min_core=min_core, min_support=min_support,
-        )
-        if not core:
-            logger.debug("Cluster %s: no shared core motif >= %d bp", cluster_id, min_core)
-            continue
-
-        coords = []
-        for _, row in cluster.iterrows():
-            coords.extend([
-                int(row["LeftIRStart"]), int(row["LeftIRStop"]),
-                int(row["RightIRStart"]), int(row["RightIRStop"]),
-            ])
-        arm_spans = []
-        for idx, row in reported.iterrows():
-            if idx in extended:
-                continue
-            arm_spans.append((int(row["LeftIRStart"]), int(row["LeftIRStop"])))
-            arm_spans.append((int(row["RightIRStart"]), int(row["RightIRStop"])))
-        # Search the cluster span +/- search_margin; whenever a site is
-        # found beyond the current span, extend the span to it and search
-        # again, so that a shufflon is followed outward from wherever the
-        # seed pairs happen to lie.
-        pair_core = core
-        span_lo, span_hi = min(coords), max(coords)
-        hits = []
-        for _ in range(50):
-            region_start = max(0, span_lo - search_margin)
-            region_end = min(len(seq), span_hi + search_margin)
-            core = _maximise_site_count(seq, pair_core, region_start, region_end, min_core)
-            hits = _find_core_occurrences(seq, core, region_start, region_end)
-            if not hits:
-                break
-            new_lo = min(span_lo, hits[0][0])
-            new_hi = max(span_hi, max(h[1] for h in hits))
-            if (new_lo, new_hi) == (span_lo, span_hi):
-                break
-            span_lo, span_hi = new_lo, new_hi
-        if not hits:
-            continue
-
-        # Orient the core so that the leftmost site is on the + strand.
-        if hits[0][2] == "-":
-            core = _reverse_complement(core)
-            flip = {"+": "-", "-": "+", ".": "."}
-            hits = [(s, e, flip[st]) for s, e, st in hits]
-
-        # Two candidate clusters can resolve to the same sites (the IR
-        # pairs of one shufflon may be more than --cluster-distance
-        # apart).  Merge them so that the locus is reported once.
-        key = (sample_id, contig, _canonical(core))
-        intervals = {(s, e) for s, e, _ in hits}
-        target = None
-        for other_id, other_intervals in resolved.get(key, []):
-            if intervals & other_intervals:
-                target = other_id
-                other_intervals |= intervals
-                break
-        if target is not None:
-            merged_into[cluster_id] = target
-            known = {
-                (r["SiteStart"], r["SiteStop"]) for r in site_rows
-                if r["cluster_id"] == target
-            }
-            hits = [h for h in hits if (h[0], h[1]) not in known]
-            for r in site_rows:
-                if r["cluster_id"] == target and any(
-                    r["SiteStart"] < ae and r["SiteStop"] > as_ for as_, ae in arm_spans
-                ):
-                    r["in_einverted_arm"] = True
-            logger.info(
-                "Cluster %s resolves to the same sites as %s; merged",
-                cluster_id, target,
-            )
-        else:
-            resolved.setdefault(key, []).append((cluster_id, intervals))
-        site_cluster_id = target or cluster_id
-
-        for s, e, strand in hits:
-            in_arm = any(s < ae and e > as_ for as_, ae in arm_spans)
-            site_rows.append({
-                "sample_id": sample_id,
-                "IR_Chr": contig,
-                "cluster_id": site_cluster_id,
-                "SiteStart": s,
-                "SiteStop": e,
-                "Strand": strand,
-                "SiteSequence": seq[s:e].upper(),
-                "core_motif": core,
-                "n_supporting_pairs": support,
-                "in_einverted_arm": in_arm,
-            })
-
-        n_new = sum(
-            1 for s, e, _ in hits
-            if not any(s < ae and e > as_ for as_, ae in arm_spans)
-        )
-        logger.info(
-            "Cluster %s: core %s (%d bp, supported by %d of %d IR pairs); "
-            "%d recognition site(s), %d of them outside any reported einverted arm",
-            cluster_id, core, len(core), support, len(cluster), len(hits), n_new,
-        )
-
-    if merged_into:
-        ir_df = ir_df.copy()
-        ir_df["cluster_id"] = ir_df["cluster_id"].replace(merged_into)
-
-    # Seed-only pairs have served their purpose (clustering and core
-    # derivation) and are not reported.
-    if "seed_only" in ir_df.columns:
-        seed_idx = set(ir_df.index[ir_df["seed_only"].astype(bool)])
-        if seed_idx:
-            logger.info(
-                "Motif refinement: %d long-arm seed pair(s) used for core "
-                "derivation only", len(seed_idx),
-            )
-        all_extended |= seed_idx
-        ir_df = ir_df.drop(columns=["seed_only"])
-
-    if all_extended:
-        ir_df = ir_df.drop(index=list(all_extended)).reset_index(drop=True)
-        logger.info(
-            "Motif refinement: removed %d extended / seed-only IR pair(s)", len(all_extended),
-        )
-
-    sites_df = pd.DataFrame(site_rows, columns=SITE_COLUMNS) if site_rows else empty_sites
-    logger.info(
-        "Motif refinement: %d recognition site(s) in %d cluster(s)",
-        len(sites_df), sites_df["cluster_id"].nunique() if len(sites_df) else 0,
-    )
-    return ir_df, sites_df

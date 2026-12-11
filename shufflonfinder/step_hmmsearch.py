@@ -121,6 +121,13 @@ def run_hmmsearch(
     return tblout
 
 
+def _has_sequences(fasta_path: str) -> bool:
+    """True if the FASTA file (optionally gzipped) has at least one record."""
+    opener = gzip.open if str(fasta_path).endswith(".gz") else open
+    with opener(fasta_path, "rt") as handle:
+        return any(line.startswith(">") for line in handle)
+
+
 def run_hmmsearch_all_profiles(
     sample: Sample,
     profiles: list[str],
@@ -140,6 +147,15 @@ def run_hmmsearch_all_profiles(
     """
     ensure_dir(outdir)
     tblouts = []
+    if not _has_sequences(sample.faa_path):
+        # hmmsearch exits with an error on an empty sequence file.  A
+        # sample without predicted proteins has no recombinase gene; it
+        # is not a failure.
+        logger.warning(
+            "%s: no protein sequences in %s; no recombinase search",
+            sample.sample_id, sample.faa_path,
+        )
+        return tblouts
     for profile in profiles:
         tblout = run_hmmsearch(sample, profile, outdir, cpus=cpus)
         tblouts.append(tblout)

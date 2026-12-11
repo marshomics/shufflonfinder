@@ -4,9 +4,16 @@
   <img src="shufflon_pipeline.png" alt="shufflonfinder pipeline overview" width="100%"/>
 </p>
 
-Annotate shufflons in bacterial genomes and plasmids. A shufflon is a set of contiguous DNA segments that a site-specific recombinase (Rci in IncI plasmids) inverts independently or in groups; each segment is delimited by short recognition sites that share a conserved core. ShufflonFinder searches predicted proteins for site-specific recombinases, looks for inverted repeats in the DNA around each hit with EMBOSS `einverted`, derives the conserved core shared by those repeats, reports every occurrence of the core as a strand-aware recognition site, and calls a shufflon when the sites are laid out as contiguous invertible segments. Each locus is written as a GFF window with a gene-organisation plot.
+Annotate shufflons in bacterial genomes and plasmids. A shufflon is a set of DNA segments that one site-specific recombinase inverts independently or in groups; the segments are delimited by short recognition sites that share a conserved core. ShufflonFinder searches predicted proteins for site-specific recombinases, looks in the DNA around each recombinase gene for a short exact motif that recurs in both orientations, reports every copy as a strand-aware recognition site, and calls a shufflon when the sites are arranged as invertible segments next to the recombinase gene and the motif belongs to a known family of recombination sites (the `sfx` sites of Rci). Two arrangements are recognised:
 
-The pipeline also lists inverted-repeat pairs that lie next to a recombinase gene without forming a shufflon ("inverton-like" windows). These are unverified candidates; see [Interpreting the two categories](#interpreting-the-two-categories).
+```
+paired       >--seg--<>--seg--<>--seg--<      + S - J + S - J + S -      IncI plasmids (R64, TP114)
+convergent   >--seg-->--seg--<--seg--<        + S + S - S -              Rci-type shufflons outside IncI plasmids
+```
+
+(`>` and `<` are sites in the two orientations, `S` a segment, `J` two sites back to back.) Each locus is written as a GFF window with a gene-organisation plot. With `--novel-cores`, loci with the same arrangement and any other motif are also reported, as candidates.
+
+The pipeline also lists inverted-repeat pairs, found with EMBOSS `einverted`, that lie next to a recombinase gene without being part of a shufflon ("inverton-like" windows). These are unverified candidates; see [Interpreting the two categories](#interpreting-the-two-categories).
 
 
 ## How it works
@@ -17,20 +24,20 @@ The pipeline also lists inverted-repeat pairs that lie next to a recombinase gen
 
 3. **Flanking extraction** maps each hit protein to its coordinates through the GFF and extracts the gene plus `--flank-bp` (default 5 kb) on each side.
 
-4. **Inverted repeat detection** runs `einverted` at two thresholds (51 and 75) on each flanking region *and on its reverse complement*, pools the hits with coordinate-based deduplication, and computes percent identity between arms. Both orientations are searched because `einverted` does not report the same repeats for a sequence and its reverse complement; without this the result would depend on which strand was deposited. Coordinates are translated back to the contig.
+4. **Inverted repeat detection** runs `einverted` at two thresholds (51 and 75) on each flanking region *and on its reverse complement*, pools the hits with coordinate-based deduplication, and computes percent identity between arms. Both orientations are searched because `einverted` does not report the same repeats for a sequence and its reverse complement. Coordinates are translated back to the contig. These pairs are used only for the inverton-like category and for display; the shufflon call does not depend on them.
 
-5. **Candidate clusters.** IR pairs are filtered by arm length and identity and clustered by proximity (`--cluster-distance`). A cluster with at least `--min-ir-pairs` pairs (default 2) and a density of at least `--min-ir-density` pairs/kb becomes a candidate.
+5. **Recognition sites.** In each flanking region, every exact motif of at least `--min-core-length` bp (default 10) that occurs at least `--min-sites` times (default 3), in both orientations, with consecutive copies no more than `--max-segment-length` apart (default 2.5 kb), is extended for as long as all copies agree. The result is the core, and its copies are the candidate sites. Copies are followed beyond the flanking region for as long as the next one is within `--max-segment-length`.
 
-6. **Recognition sites.** For each candidate cluster the conserved core is derived from the repeat arms: the longest k-mer (≥ `--min-core-length`, default 10 bp) present in both arms of the largest number of pairs, compared in a strand-independent way. The core is then trimmed to the longest sub-motif shared by the largest number of sites, and every exact occurrence in the cluster region is reported as a recognition site with its strand. The search continues outward from each newly found site until no more are found.
+6. **Shufflon call.** A cluster of sites is called when it meets the conditions listed under [Shufflon call](#shufflon-call): the sites are arranged as invertible segments, the motif is too long and too frequent in the locus to be a chance repeat, it is not a repeat family dispersed over the contig, a recombinase gene lies directly beside the site array, and the core is of a known site family (or `--novel-cores` is given).
 
 7. **GFF generation and merging** adds `hmm_hit`, `inverted_repeat` and `recognition_site` features to the annotation GFF.
 
-8. **Window extraction and classification.** Each cluster is classified as:
+8. **Window extraction.**
 
-   * **Shufflon-like** when its recognition sites follow the shufflon architecture (see [Shufflon call](#shufflon-call)).
-   * **Inverton-like** when it is not shufflon-like but at least one complete IR pair lies within 2000 bp of an HMM-hit CDS.
+   * **Shufflon-like**: one window per called cluster of recognition sites, with the adjacent recombinase gene.
+   * **Inverton-like**: inverted-repeat pairs that are not inside a called shufflon and have at least one complete pair within 2000 bp of an HMM-hit CDS.
 
-   Other clusters are skipped. Each window GFF carries `inverted_repeat`, `recognition_site`, `hmm_hit`, `CDS` and `invertible_segment` features.
+   Each window GFF carries `inverted_repeat`, `recognition_site`, `hmm_hit` and `CDS` features; shufflon-like windows also carry `invertible_segment` features.
 
 9. **Plots.** One PNG and one SVG per window: recognition sites (black) and inverted repeats (one colour per pair) above the gene line, CDS and recombinase on it, invertible segments below.
 
@@ -98,6 +105,9 @@ shufflonfinder --input-fasta my_genome.fna --outdir results/
 # Directory of genomes, 8 threads per tool
 shufflonfinder --input-fasta genomes/ --outdir results/ --cpus 8
 
+# Complete circular replicons (plasmids, closed chromosomes)
+shufflonfinder --input-fasta plasmids/ --outdir results/ --circular
+
 # Pre-annotated samples (skip Prokka)
 shufflonfinder --sample-sheet samples.tsv --outdir results/
 
@@ -152,21 +162,34 @@ The directory can contain `.hmm` or `.hmm.gz` files, one profile per file. File 
 --hmm-dir PATH            Directory of .hmm/.hmm.gz profiles (default: bundled profiles)
 --cpus INT                Threads per tool invocation (default: 4)
 --bitscore FLOAT          Minimum HMM bitscore to keep a hit (default: 25.0)
---flank-bp INT            DNA extracted on each side of a hit protein, bp (default: 5000)
---window-size INT         Distance for grouping unclustered IRs and attaching HMM hits to a window (default: 3000)
+--flank-bp INT            DNA searched on each side of a hit protein, bp (default: 5000)
+--circular                Treat every input sequence as a circular replicon when calling recognition sites
+
+Shufflon call
+--min-sites INT           Minimum number of distinct recognition sites (default: 3)
+--min-core-length INT     Minimum length of the exact core shared by the sites, bp (default: 10)
+--max-segment-length INT  Maximum distance between consecutive sites of a locus, bp (default: 2500)
+--max-chance FLOAT        Maximum chance expectation of a site cluster (default: 1e-4)
+--max-recombinase-distance INT
+                          Maximum distance between the site array and the recombinase gene beside it, bp (default: 1000)
+--novel-cores             Also call loci whose core is not of a known site family (at least 4 distinct sites); candidates
+
+Inverted-repeat pairs (inverton-like windows and display only)
+--window-size INT         Distance for grouping IR pairs and attaching HMM hits to a window (default: 3000)
 --min-ir-arm-length INT   Minimum IR arm length, bp (default: 13)
 --max-ir-arm-length INT   Maximum IR arm length reported, bp (default: 35)
 --min-ir-identity FLOAT   Minimum percent identity between IR arms (default: 85.0)
---min-ir-pairs INT        Minimum IR pairs for a cluster to become a candidate (default: 2)
---min-sites INT           Minimum recognition sites for a shufflon-like call (default: 3)
---min-core-length INT     Minimum length of the conserved core motif, bp (default: 10)
+--min-ir-pairs INT        Minimum IR pairs for nearby pairs to be grouped as one cluster (default: 2)
 --cluster-distance INT    Maximum gap between IR pairs chained into one cluster (default: 1000)
 --min-ir-density FLOAT    Minimum IR pairs per kilobase in a cluster (default: 1.0)
+
 --skip-prokka             Use <name>.faa / <name>.gff next to each input FASTA instead of running Prokka
 --ko-profiles-dir PATH    KOfamscan profile directory (must contain profiles/ and ko_list)
 -v                        Debug messages (default level is INFO)
 -q                        Errors only
 ```
+
+`--circular` is for complete replicons. The search region of a recombinase gene near one end of the sequence then continues at the other end, and a shufflon that spans the first base is reported as one locus (`wraps_origin`). The sequence is also read without crossing the first base, so the option does not remove a call made without it. In 1,367 complete plasmids with Rci-type sites, 12% of the loci lie within 2.5 kb of a sequence end. Inverted-repeat detection (step 4) is not circular.
 
 
 ## Output structure
@@ -187,8 +210,9 @@ results/
     │   ├── IRs_remapped.tsv                   # All IR pairs, contig coordinates
     │   └── IRs_filtered.tsv                   # After arm-length and identity filters
     ├── 05_shufflon_filter/
-    │   ├── IRs_shufflon_candidates.tsv        # IR pairs in candidate clusters
-    │   └── recognition_sites.tsv              # Core-motif sites of candidate clusters
+    │   ├── recognition_sites.tsv              # Every site of every cluster of recurring cores
+    │   ├── site_clusters.tsv                  # One row per cluster: evidence, call, reason when not called
+    │   └── IR_clusters.tsv                    # IR pairs grouped by proximity
     ├── 06_gff/
     │   ├── hmm_hits/  ir/  merged/            # Feature GFFs and the merged annotation
     └── 07_shufflon_windows/
@@ -205,7 +229,7 @@ Summary files are written only when at least one window of that category exists.
 
 ### Batches and failures
 
-All samples of one invocation go through each step together, and the window files are written at the end. If an external tool fails on a sample (for example Prokka on a FASTA with no contig of 200 bp or more), that sample is dropped, the others are completed, the failures are listed in `<outdir>/failed_samples.tsv`, and the exit status is 2. For large collections run batches of a few hundred samples per invocation and give each batch its own `--outdir`: `failed_samples.tsv` is rewritten by every run, and concurrent runs into one directory have not been tested.
+All samples of one invocation go through each step together, and the window files are written at the end. If an external tool fails on a sample (for example Prokka on a FASTA with no contig of 200 bp or more), that sample is dropped, the others are completed, the failures are listed in `<outdir>/failed_samples.tsv`, and the exit status is 2. A sample without any predicted protein is not a failure: it is reported with a warning and has no windows. For large collections run batches of a few hundred samples per invocation and give each batch its own `--outdir`: `failed_samples.tsv` is rewritten by every run, and concurrent runs into one directory have not been tested.
 
 ### Coordinates
 
@@ -213,15 +237,17 @@ All `.tsv` tables in `04_inverted_repeats/` and `05_shufflon_filter/` use 0-base
 
 ### Key output files
 
-`07_shufflon_windows/shufflon_like_summary.tsv` and `inverton_like_summary.tsv` — one row per CDS in a window. Window-level columns: `sample_id`, `window_id`, `contig`, `contig_original`, `window_start`, `window_end`, `window_length_bp`, `n_ir_pairs`, `ir_coords`, `n_recognition_sites`, `recognition_site_coords` (`start-end(strand)`), `core_motif`, `site_architecture`, `n_invertible_segments`, `invertible_segment_coords`. CDS-level columns: `locus_tag`, `cds_start`, `cds_end`, `strand`, `product`, `cds_source`, `is_hmm_hit`, `hmm_profiles` (semicolon-separated), `gff_path`.
+`07_shufflon_windows/shufflon_like_summary.tsv` and `inverton_like_summary.tsv` — one row per CDS in a window. Window-level columns: `sample_id`, `window_id`, `contig`, `contig_original`, `window_start`, `window_end`, `window_length_bp`, `wraps_origin`, `n_ir_pairs`, `ir_coords`, `n_recognition_sites`, `recognition_site_coords` (`start-end(strand)`), `core_motif`, `site_architecture`, `shufflon_class` (`paired` or `convergent`), `site_family` (`Rci` or `novel`), `n_distinct_sites`, `chance_expectation`, `n_core_copies_elsewhere`, `recombinase_distance`, `distance_to_contig_end`, `n_invertible_segments`, `invertible_segment_coords`. CDS-level columns: `locus_tag`, `cds_start`, `cds_end`, `strand`, `product`, `cds_source`, `is_hmm_hit`, `hmm_profiles` (semicolon-separated), `gff_path`. For a locus that spans the first base of a circular sequence, `window_start` is greater than `window_end` and the window GFF and plot show it as one continuous stretch.
 
-`site_architecture` lists the sites left to right by strand, with the gap between consecutive sites given as `J` (junction, ≤20 bp), `S` (segment, ≥100 bp) or `x` (neither). TP114 reads `+ S - J + S - J + S - J + S -`.
+`site_architecture` lists the sites left to right by strand, with the gap between consecutive sites given as `J` (junction, ≤20 bp), `S` (segment, 100 bp to `--max-segment-length`) or `x` (neither). TP114 reads `+ S - J + S - J + S - J + S -`.
 
-`05_shufflon_filter/recognition_sites.tsv` — one row per recognition site: `sample_id`, `IR_Chr` (contig), `cluster_id`, `SiteStart`, `SiteStop`, `Strand`, `SiteSequence`, `core_motif`, `n_supporting_pairs` (IR pairs whose two arms both contain the core), `in_einverted_arm` (False for sites that no reported `einverted` arm covers).
+`05_shufflon_filter/site_clusters.tsv` — one row per cluster of recurring cores, called or not: `sample_id`, `IR_Chr` (contig), `cluster_id`, `start`, `end`, `wraps_origin`, `n_sites`, `n_distinct_sites`, `core_motif`, `core_length`, `site_strands`, `site_architecture`, `shufflon_class`, `site_family`, `complete` (both outer sites point into the locus), `chance_expectation`, `n_core_copies_elsewhere` (copies of the core on the rest of the contig), `longest_shared_repeat` (longest stretch identical between two sites), `recombinase_distance` (bp between the site array and the nearest recombinase gene beside it; negative when they overlap), `distance_to_contig_end` (bp between the locus and the nearer contig end; 0 when it spans the first base), `call`, `reason` (the first condition that an uncalled cluster fails). Most rows are uncalled: any 10-mer with three copies in a flanking region is listed. Use the table to see why an expected locus was not called.
 
-`05_shufflon_filter/IRs_shufflon_candidates.tsv` — IR pairs of candidate clusters with `cluster_id`.
+`05_shufflon_filter/recognition_sites.tsv` — one row per site of every cluster: `sample_id`, `IR_Chr`, `cluster_id`, `site_index`, `SiteStart`, `SiteStop`, `Strand`, `SiteSequence`, `core_motif`, `shufflon_class`, `call`.
 
-Window GFFs: `inverted_repeat` features are named `inverted_repeat_NN_FOR` / `_REV`; FOR and REV are the left and right arm of one pairwise alignment, not the orientation of a site. `recognition_site` features carry the site orientation in the strand column. `invertible_segment` features run from the start of one site to the end of the next.
+`05_shufflon_filter/IR_clusters.tsv` — IR pairs grouped by proximity, with `cluster_id`.
+
+Window GFFs: `inverted_repeat` features are named `inverted_repeat_NN_FOR` / `_REV`; FOR and REV are the left and right arm of one pairwise alignment, not the orientation of a site. `recognition_site` features carry the site orientation in the strand column and `core_motif`, `cluster_id`, `site_index`, `shufflon_class` and `call` as attributes. `invertible_segment` features run from the start of one site to the end of the next.
 
 
 ## HMM profiles
@@ -235,63 +261,71 @@ A protein is a hit if it scores at or above `--bitscore` against any profile. On
 
 `einverted` is run with `-maxrepeat 750 -gap 100` at threshold 51 (match 5, mismatch −9) and threshold 75 (match 5, mismatch −15), on both orientations of each flanking region. Hits from the four runs are pooled; two hits are the same detection when all four arm coordinates agree within 3 bp. Pairs whose arms are less than 30 bp apart are discarded.
 
-`--min-ir-arm-length` (default 13) and `--min-ir-identity` (default 85%) apply to every pair. `--max-ir-arm-length` (default 35) limits which pairs are *reported*; pairs with arms up to three times that length are still used to seed clusters and to derive the core, because an arm that spans two abutting recognition sites (2 × site + junction) carries the core motif. They are not written to `IRs_filtered.tsv` or to any GFF.
+`--min-ir-arm-length` (default 13), `--max-ir-arm-length` (default 35) and `--min-ir-identity` (default 85%) select the pairs that are reported. `IRs_remapped.tsv` holds every pair before filtering and `IRs_filtered.tsv` the reported pairs.
 
-`IRs_remapped.tsv` holds every pair before filtering and `IRs_filtered.tsv` the reportable pairs.
+Inverted-repeat pairs do not enter the shufflon call. They are weak evidence on their own: with the default filters, pairs occur about 4.0 times per 10 kb in *E. coli* K-12 DNA and about 2.9 times per 10 kb in the same DNA after dinucleotide shuffling (150 random 10-kb segments). Pairs inside a called shufflon are shown in its window; the others can form inverton-like windows.
 
 
 ## Shufflon call
 
-Pair counts are weak evidence: with the default filters, inverted-repeat pairs occur about 4.0 times per 10 kb in *E. coli* K-12 DNA and about 2.9 times per 10 kb in the same DNA after dinucleotide shuffling (150 random 10-kb segments). The call therefore rests on the recognition sites.
+Sites recognised by one recombinase share a conserved core, and recombination between two sites in opposite orientation inverts the DNA between them. Conditions 1–8 below use only these two facts and the position of the recombinase gene. They are necessary but, in real plasmid DNA, not sufficient: replication iterons, partition sites and the ends of mobile elements sometimes meet all of them. Condition 9 therefore asks that the motif be one that is known from characterised shufflons.
 
-Sites recognised by one recombinase share a conserved core, so a cluster in which no core of at least `--min-core-length` bp is shared by two or more IR pairs is never shufflon-like. When a core is found, the sites are sorted by position and each gap between consecutive sites is classed as a junction (≤20 bp) or a segment (≥100 bp). A cluster is shufflon-like when:
+**Arrangement.** Sites are sorted by position and each gap between consecutive sites is classed as a junction `J` (≤20 bp: two sites back to back), a segment `S` (100 bp to `--max-segment-length`) or neither. Read in one direction, the sites must form *units*: one or more `+` sites followed by one or more `-` sites, all separated by segments. Units may follow each other only through a `- J +` junction.
 
-1. it has at least `--min-sites` sites (default 3);
-2. every gap is a junction or a segment;
-3. there is at least one junction, the two sites of each junction are in opposite orientation, and all junctions have the same orientation pattern;
-4. there are at least two segments;
-5. an outermost site that borders a segment points into the shufflon (if junctions read `- J +`, the leftmost site is `+` and the rightmost `-`);
-6. the segments are contiguous: junctions outnumber the places where two segments are separated by a single site (R64 and R621a have one such place and two junctions; the other shufflons tested have none).
+```
+paired       + S - J + S - J + S -            several units; R64, TP114 and other IncI-type shufflons
+             + S - J + S + S - J + S -        a unit can hold more than two sites (R64)
+convergent   + S + S + S - S - S -            a single unit, no junction
+```
 
-Conditions 1–5 hold in every inversion state of a shufflon; none of the conditions depends on the strand of the input, and they tolerate a shufflon cut by a contig end. Interspersed repeats (for example dRS3 repeats and DNA-uptake sequences in *Neisseria*) also share a core in both orientations but fail conditions 2, 3, 5 or 6.
+This is the set of arrangements that inversions can produce from each other. Inverting the DNA between a `+` site and a `-` site of a unit reverses the order and the orientation of the sites in between, which leaves a unit a unit; the junctions between units are not changed by inversions inside a unit, and an inversion that spans a junction carries it along as `- J +`. The conditions therefore hold for every inversion state of a locus, on either strand of the input. Copies of an insertion sequence, the ends of a transposon, direct repeats and tandem hairpins share a core in both orientations but are not arranged as units.
 
-The core is reported in the orientation in which it reads 5'→3' on the forward strand at the leftmost site. For Rci sites this is `GTGCCAATCCGGT`, the first 13 bp of the 19-bp repeat, and the strand agrees with the GenBank annotations of R64 and TP114.
+A cluster of sites that share an exact core of at least `--min-core-length` bp is called shufflon-like when all of the following hold:
 
-The reported site interval is the invariant core. The functional site is longer (the R64 `sfx` site is 31 bp, of which 19 bp are conserved); only the invariant part can be delimited from one sequence.
+1. **Units.** Every gap is a junction or a segment and the sites form units as described above.
+2. **Ends.** The outermost sites point into the locus. A locus may instead end in a junction on one side (a shufflon cut by a contig end, or an extra half-junction); the outer site of that junction is reported but not counted. Junctions at both ends with no unpaired site are an array of hairpins and are not called.
+3. **Class.** `paired`: at least one junction and at least two segments. `convergent`: no junction, sites in both orientations. Sites with a palindromic core have no orientation and are accepted only in the paired layout.
+4. **Number of sites.** At least `--min-sites` counted sites are distinct. Sites that are identical over more than 105 bp are copies of one duplicated sequence and count once.
+5. **Not a chance repeat.** The chance expectation is at most `--max-chance`. It is the expected number of motifs of the core's length with as many copies in a 5-kb window of random DNA with the base composition of the contig: *E* = *W* (2*W* *p*)^(*n*−1) / *n*!, with *W* = 5000, *n* the number of distinct sites and *p* the probability of the core. With the default 10⁻⁴, three sites need a core of about 13 bp and four sites about 11 bp.
+6. **Not a dispersed repeat.** The copies of the core on the rest of the contig, beyond the number expected by chance, are at most twice the number of sites in the locus. REP elements, DNA-uptake sequences and insertion-sequence ends fail this.
+7. **Not RNA genes.** Fewer than half of the sites lie in annotated tRNA, rRNA or tmRNA genes (copies of an RNA gene share long exact motifs).
+8. **Recombinase beside the sites.** A recombinase gene (HMM hit) lies within `--max-recombinase-distance` bp (default 1000) of the outermost site, outside the site array; it may overlap the array by up to 100 bp. A recombinase gene between the sites does not count: that is the layout of a transposon with a resolvase gene between its terminal repeats.
+9. **Known site family.** The core contains `CAATCC` or `AATCCGG` on either strand, that is, most of the octamer `CAATCCGG`. This octamer is shared by the `sfx` sites of every Rci-type shufflon used for validation: seven IncI-type plasmids and the 14 loci outside IncI plasmids listed by Katalinić et al. (ACS Synth. Biol., doi:10.1021/acssynbio.4c00790). `site_family` is then `Rci`. With `--novel-cores`, a locus with any other core (`site_family` = `novel`) is called when it has at least four distinct sites; see [Interpreting the two categories](#interpreting-the-two-categories).
+
+When different motifs of one site family give clusters with different numbers of sites, the cluster with the most sites is tried first, and a cluster with fewer sites is accepted only if it leaves out at most one of them. Of called loci that overlap, one of a known site family takes precedence, then the one with the most distinct sites.
+
+The core is reported in the orientation in which it reads 5'→3' on the forward strand at a `+` site. For Rci sites of IncI plasmids this is `GTGCCAATCCGGT`, the first 13 bp of the 19-bp repeat, and the strand agrees with the GenBank annotations of R64 and TP114. The reported site interval is the invariant core. The functional site is longer (the R64 `sfx` site is 31 bp, of which 19 bp are conserved); only the invariant part can be delimited from one sequence.
+
+`site_clusters.tsv` gives the evidence for every cluster and, for uncalled ones, the first condition that failed. The conditions are tested in the order given, so a cluster whose `reason` is "the core is not of a known recognition-site family" meets conditions 1–8.
 
 
 ## Interpreting the two categories
 
-**Shufflon-like** windows are positive calls with the specificity described under [Validation](#validation).
+**Shufflon-like** windows are positive calls with the sensitivity and specificity described under [Validation](#validation). `shufflon_class`, `site_family`, `core_motif`, `n_distinct_sites`, `chance_expectation` and `recombinase_distance` in the summary give the evidence for each call. A locus with a small `distance_to_contig_end` may be incomplete.
 
-**Inverton-like** windows are not. The criterion (one IR pair within 2 kb of a recombinase gene) is met near most recombinase genes by chance: *E. coli* K-12 MG1655 gives 28 inverton-like windows from 19 HMM-hit proteins. The two characterised invertible elements of that genome are outside the search space (the *fim* switch has 9-bp repeats; the e14 P-region is 1.8 kb, beyond `-maxrepeat 750`). Treat inverton-like windows as candidates to be tested with read-level evidence (for example PhaseFinder or PhaVa); they are useful for ranking, with `n_recognition_sites`, `core_motif` and the arm identity in the GFF as guides.
+Calls with `site_family` = `novel` appear only with `--novel-cores`. They have the arrangement of a shufflon but a motif that is not known from one, and a minority of them (3 of 19 in the validation sample) were multiple-inversion systems when inspected (see [Validation](#validation)). Look at the genes in the window: alternative 3' ends of one gene (pilus tip adhesin, phage tail fibre) inside the segments support a shufflon; a replication initiator, partition or transposase gene between the sites does not.
+
+**Inverton-like** windows are not positive calls. The criterion (one IR pair within 2 kb of a recombinase gene) is met near most recombinase genes by chance: *E. coli* K-12 MG1655 gives 28 inverton-like windows from 19 HMM-hit proteins. The two characterised invertible elements of that genome are outside the search space (the *fim* switch has 9-bp repeats; the e14 P-region is 1.8 kb, beyond `-maxrepeat 750`). Treat inverton-like windows as candidates to be tested with read-level evidence (for example PhaseFinder or PhaVa).
 
 
 ## Validation
 
-Tested on `einverted` 6.6.0, HMMER 3.4, Prokka 1.15.6. Ground truth for R64 and TP114 is the curated feature table of the GenBank record (tables in `tests/data/`); for the other plasmids, every occurrence of the Rci spacer-plus-arm 12-mer `GTGCCAATCCGG`.
+Tested with `einverted` 6.6.0, HMMER 3.4 and Prokka 1.15.6. All numbers are for the default options unless stated.
+
+### Reference shufflons
+
+Ground truth for R64 and TP114 is the curated feature table of the GenBank record (tables in `tests/data/`); for the other IncI-type plasmids, every occurrence of the Rci 12-mer `GTGCCAATCCGG`.
 
 | Sequence | Sites | Result |
 |---|---|---|
-| R64, AP005147.1 | 7 | 7/7 sites, correct strand and position; 4 segments (B, C, D, A) |
-| TP114, MF521836.2 | 8 | 8/8 sites; 4 segments |
+| R64, AP005147.1 | 7 | 7/7 sites, correct strand and position; 4 segments (B, C, D, A); `paired` |
+| TP114, MF521836.2 | 8 | 8/8 sites; 4 segments; `paired` |
 | Reverse complement and 20-kb rotation of each | 7, 8 | identical calls |
-| R721, AP002527.1 | 6 | 6/6 |
-| ColIb-P9, AB021078.1 | 6 | 6/6 |
-| R621a, AP011954.1 | 7 | 7/7 |
-| pCT, FN868832.1 | 6 | 6/6 |
-| pHNSHP45, KP347127.1 | 4 | 4/4 |
-| *E. coli* K-12 MG1655, *S.* Typhimurium LT2, *P. putida* KT2440, *B. fragilis* NCTC 9343, *N. meningitidis* MC58 (chromosomes) | – | no shufflon-like window |
+| R64 and TP114 rotated so that the sequence starts inside the shufflon, `--circular` | 7, 8 | all sites, one locus, `wraps_origin` |
+| R721 AP002527.1, ColIb-P9 AB021078.1, R621a AP011954.1, pCT FN868832.1, pHNSHP45 KP347127.1 | 6, 6, 7, 6, 4 | all sites |
+| 30 in-silico inversion states (5 each of R64, TP114, CP027479.1, MN961672.1, CP015879.1, CP085531.1) | 7–17 | every site in every state, no extra site |
 
-No recognition site outside the truth set was reported for any plasmid.
-
-As a larger check without curated ground truth, 800 randomly chosen complete plasmids (Prokka annotations, sample-sheet mode) gave four shufflon-like windows, all in *E. coli* plasmids and all with the Rci core (`GTGCCAATCCGGT`, or `GCCAATCCGGT` where a site differs in the first two bases). Twenty-two other clusters with three or more core-sharing sites (iteron-like and other repeats) were not called.
-
-The same 800 sequences were scanned independently for the 10-mer `GCCAATCCGG` on both strands. Six plasmids have three or more occurrences within 2.5 kb of each other:
-
-- four have back-to-back site pairs; these are the four shufflon-like calls, with the same number of sites (7, 7, 6, 6);
-- one (CP042168.1) has six identical copies on one strand about 2 kb apart, which are direct repeats;
-- one (CP085531.1, *Vogesella* sp. XCS3) has eight sites that match the Rci consensus `GCCAATCCGGTNNNTGG`, three on one strand followed by five on the other, between a type II/IV secretion gene and a tyrosine recombinase gene. This is probably a shufflon of a different architecture and it is **not called**: every pair of opposite-strand sites is more than 750 bp apart, and there are no back-to-back sites (see [Limitations](#limitations)).
+No recognition site outside the truth set was reported for any of these.
 
 To repeat the acceptance test:
 
@@ -300,19 +334,67 @@ shufflonfinder --input-fasta MF521836.2.fasta --outdir out/
 python tests/validate_reference.py out/MF521836.2 tests/data/TP114_MF521836.2_sites.tsv
 ```
 
-The seven shufflons used here are all Rci-type shufflons of IncI1, IncI2, IncIγ and IncK plasmids, in which neighbouring segments are separated by two back-to-back sites. Sensitivity has been measured only for that architecture. The method does not use the Rci site sequence, but the conditions under [Shufflon call](#shufflon-call) assume the architecture, and the CP085531.1 locus above shows that a multiple-inversion locus arranged differently is missed.
+### Published Rci-type shufflons outside IncI plasmids
+
+Katalinić et al. (ACS Synth. Biol., doi:10.1021/acssynbio.4c00790) list 14 shufflon invertases with their `sfx` sites, in 14 chromosome and plasmid sequences of *Pectobacterium*, *Pseudomonas*, *Kosakonia*, *Enterobacter*, *Hafnia*, *Yersinia*, *Methylovorus* and *Burkholderia*. The listed sites form 15 loci (two in *B. ubonensis* CP020738.1), all of the `convergent` arrangement, with 3 to 17 sites. Fourteen of the 15 loci are called with every listed site (two with one further site). The locus of *M. glucosetrophus* plasmid pMsip01 is not called (see [Limitations](#limitations)). The previous version called none of them.
+
+### Census of Rci-type sites in 142,805 plasmid sequences
+
+Independently of the pipeline, all sequences of a plasmid database were scanned for the 10-mer `GCCAATCCGG`. 1,367 plasmids have 1,419 clusters of three or more copies within 2.5 kb of each other. By arrangement of the copies: 1,015 paired, 199 convergent, 166 paired but with an incomplete end (86 of them within 2.5 kb of a sequence end), 19 direct repeats, 20 other. The plasmids were split in two halves by a hash of their identifier. One half was used while the rules were developed; the other was run once after the rules were fixed.
+
+Loci called with every site / loci:
+
+| Half | Arrangement | Previous version | This version | This version, `--circular` |
+|---|---|---|---|---|
+| development | paired | 440/519 | 501/519 | 506/519 |
+| development | convergent | 0/103 | 96/103 | 97/103 |
+| development | paired, incomplete end | 11/63 | 14/63 | 24/63 |
+| held-out | paired | 417/496 (84%) | 476/496 (96%) | 483/496 (97%) |
+| held-out | convergent | 0/96 | 86/96 (90%) | 87/96 (91%) |
+| held-out | paired, incomplete end | 21/103 | 18/103 | 34/103 |
+
+Of the 22 held-out paired and convergent loci that are not called in full with `--circular`: 13 gave no cluster of Rci-type sites in the search region of any recombinase gene (7 of them are in plasmids without any recombinase hit), 3 have the nearest recombinase gene 1.2–2.6 kb from the sites, 2 have too few distinct sites for a 10-bp core, and 4 are called with fewer sites than the motif count. In the 605 called held-out loci the recombinase gene is 12–972 bp from the outermost site (median 51, 99% within 468 bp, 4 loci beyond 500 bp), and 21 loci span the first base of the sequence.
+
+### Random plasmids
+
+Each sample was scanned independently for clusters of three or more copies of `G[CT]CAATCCGG` (both published variants of the Rci core) within 2.5 kb.
+
+| Sample | Motif clusters, paired or convergent | Of these called in full (`--circular`) | Previous version | All shufflon-like calls |
+|---|---|---|---|---|
+| 800 plasmids (development) | not scanned | – | – | 6 (previous version: 4) |
+| 4,000 plasmids (first held-out sample) | 37 | 36 | 25 | 37 |
+| 4,000 plasmids (second held-out sample) | 36 | 35 | not run | 36 |
+
+The 37 calls in the first held-out sample are the 36 above and one paired locus with an incomplete end. The 36 calls in the second are the 35 above and one locus that the linear motif scan could not see, because it spans the first base of the sequence. Every call in the three samples has a core of the Rci family.
+
+The first held-out sample was first run before condition 9 existed, with a recombinase distance of 500 bp. Conditions 1–8 alone gave 68 calls: the 37 Rci-type loci and 31 loci with 14 other cores. On inspection two of the 14 were invertase systems of phage tail-fibre genes; the others were replication iterons (one RepFIB iteron arrangement accounted for 17 calls), partition sites, ends of insertion sequences and transposons, and repeats inside genes. This is why condition 9 was added. It was then tested on the second sample and on the control chromosomes below. The default of `--max-recombinase-distance` was 500 bp during these runs and was raised to 1000 bp afterwards; all numbers in this section are from a complete rerun with 1000 bp unless stated. The change added 4 calls in the held-out half of the census and 2 in the second random sample, and none in the development data or the chromosomes.
+
+### Control chromosomes
+
+No shufflon-like window in 25 complete chromosomes: *E. coli* K-12 MG1655, *S.* Typhimurium LT2, *P. putida* KT2440, *B. fragilis* NCTC 9343, *N. meningitidis* MC58 (development); *B. subtilis* 168, *P. aeruginosa* PAO1, *S. aureus* NCTC 8325, *V. cholerae* N16961 chromosome I, *K. pneumoniae* MGH 78578, *M. tuberculosis* H37Rv, *C. difficile* 630, *H. pylori* 26695, *L. monocytogenes* EGD-e, *S.* Typhi CT18 (first held-out set); *C. crescentus* CB15, *S. pneumoniae* TIGR4, *H. influenzae* Rd KW20, *C. jejuni* NCTC 11168, *Y. pestis* CO92, *A. baumannii* ATCC 17978, *L. pneumophila* Philadelphia 1, *E. faecalis* V583, *S. oneidensis* MR-1, *B. thetaiotaomicron* VPI-5482 (second held-out set). As far as we know, no Rci-type shufflon has been described in these chromosomes. *B. fragilis* has multiple-inversion loci of a kind that is out of scope (see [Limitations](#limitations)).
+
+### Chance
+
+The site search was repeated on dinucleotide-shuffled copies of 1,642 plasmids of the second held-out sample (two shuffles each, 4,743 search regions). No locus was called, with or without `--novel-cores`. One cluster in the shuffled sequences (97 Mb) was arranged as units with a chance expectation below 10⁻⁴, against 111 in the unshuffled sequences (48 Mb).
+
+### `--novel-cores`
+
+In the second held-out sample `--novel-cores` gave 19 calls in addition to the 36 Rci-type ones. Three were invertase systems of phage tail-fibre genes next to a serine invertase gene (cores `GCAGCATTTTCTTCTGAAA` and `TTGGTTTGGGGGAAGGCTC`). The other sixteen included ends of insertion sequences and transposons, replication iterons and repeats inside genes. In the 20 held-out chromosomes it gave two calls, both in *C. difficile* 630 (10- and 11-bp cores with 18 and 11 further copies elsewhere in the chromosome, next to large serine recombinase genes); neither looks like a shufflon. Treat `novel` calls as candidates to inspect.
 
 
 ## Limitations
 
-- **Linear input.** Sequences are not treated as circular. A shufflon split by the start of a plasmid sequence is found only in part (if at all), and a recombinase gene within `--flank-bp` of a contig end has a shorter search region.
-- **Architecture.** A shufflon-like call needs back-to-back site pairs (junctions) between segments, as in IncI-type shufflons. A locus whose sites are all separated by segments, for example the probable shufflon of *Vogesella* plasmid CP085531.1 (site orientations `+ + + - - - - -`), is not called and is not otherwise flagged. No shufflon-like call is therefore not evidence that a sequence has no multiple-inversion system.
-- **Segment length.** `einverted -maxrepeat 750` limits the pairs that seed a cluster to arms less than 750 bp apart. Sites farther out are still found once a core is known, as long as consecutive sites are within 1 kb of each other.
-- **Exact core.** A site must contain the core exactly. A degenerate site that differs within the core is not reported.
-- **Two seed pairs.** A cluster needs two IR pairs that both contain the core. A shufflon in which `einverted` reports fewer is missed.
-- **Fragmented assemblies.** Shufflon repeats often break short-read assemblies; a truncated shufflon is called only if the remaining sites still satisfy the conditions above.
-- **Recombinase required.** Only DNA within `--flank-bp` of an HMM-hit protein is searched.
-- **Repeat families.** A repeat family whose copies happen to be arranged like shufflon segments would be called; the `core_motif` column makes such cases easy to recognise.
+- **A call is structural.** It says that a recombinase gene has beside it a set of sites arranged as invertible segments. Whether the segments invert has to be shown with read-level evidence.
+- **Known site family.** By default only loci with Rci-type sites are called. Multiple-inversion systems with other sites (for example the invertase systems of phage tail-fibre genes) are reported only with `--novel-cores`, where they are mixed with other kinds of repeat.
+- **Recombinase gene beside the sites.** Only DNA within `--flank-bp` of an HMM-hit protein is searched, and the gene must lie within `--max-recombinase-distance` of the site array. Multiple-inversion systems whose recombinase is encoded elsewhere in the genome, such as those of *Bacteroides fragilis* (Cerdeño-Tárraga et al. 2005, Science 307:1463; Nakayama-Imaohji et al. 2009, J Bacteriol 191:6003), are not found. A shufflon whose recombinase gene is missing, disrupted or on another contig is not called.
+- **Exact core.** All sites must share an exact motif of at least 10 bp. Sites that share less, such as the degenerate crossover sites of serine invertases (Gin, Hin, Cin, Pin and the Min system of plasmid p15B), are not found. A site that differs from the others inside the core is not listed, and the locus is called only if the remaining sites meet the conditions.
+- **Three sites need a long core.** With three distinct sites the core must be about 13 bp, with four about 11 bp. The published Rci-type locus of *Methylovorus glucosetrophus* plasmid pMsip01 (CP001675.1) is not called: it spans the first base of the sequence, its six sites share only 10 bp, and three of them are copies inside long inverted duplications (350–440 bp), which leaves three distinct sites.
+- **Long repeats.** Loci that invert through repeats longer than 105 bp (for example *hsdS* specificity-gene shufflons) are treated as duplicated sequence and not called.
+- **Extra or missing site.** The core is the longest motif shared by all sites, and for cores of 10–11 bp a chance copy inside the locus is occasionally reported as a site. Compare `SiteSequence` beyond the core when the exact number of sites matters.
+- **Annotation.** The RNA-gene filter and the recombinase test use the annotation. The bundled profiles include two transposase families (PF01548, PTHR36172); a call whose only neighbouring hit is one of these deserves a second look (`hmm_profiles` in the summary).
+- **Contig ends.** A shufflon cut by a contig end is called only if the remaining sites still meet the conditions; `distance_to_contig_end` shows how close a call is to an end. Shufflon repeats often break short-read assemblies.
+- **Circular sequences.** Sequences are read as linear unless `--circular` is given. Inverted-repeat detection is always linear.
+- **Segment length.** Consecutive sites more than `--max-segment-length` apart are not joined into one locus.
 
 
 ## Project layout
@@ -326,13 +408,15 @@ shufflonfinder/
 │   ├── step_prokka.py           # Prokka wrapper, contig-name mapping
 │   ├── step_hmmsearch.py        # Multi-profile HMM search
 │   ├── step_flanking.py         # Flanking DNA extraction
-│   ├── step_phava.py            # einverted IR detection, core motif, recognition sites
+│   ├── step_phava.py            # einverted IR detection, filtering and grouping of IR pairs
+│   ├── step_sites.py            # Recognition sites from recurring cores, shufflon call
 │   ├── step_gff.py              # GFF generation, merging, window classification
 │   ├── step_clinker.py          # Gene-organisation plots
 │   ├── step_kofamscan.py        # KOfamscan on IR-overlapping CDS
 │   └── hmms/                    # Bundled HMM profiles (.hmm.gz)
 ├── tests/
 │   ├── test_units.py            # Unit tests (pytest)
+│   ├── test_sites.py            # Unit tests of site discovery and the shufflon call
 │   ├── validate_reference.py    # Acceptance test against curated sites
 │   └── data/                    # Curated R64 and TP114 recognition sites
 ├── pyproject.toml
