@@ -353,7 +353,7 @@ Loci called with every site / loci:
 | held-out | convergent | 0/96 | 86/96 (90%) | 87/96 (91%) |
 | held-out | paired, incomplete end | 21/103 | 18/103 | 34/103 |
 
-Of the 22 held-out paired and convergent loci that are not called in full with `--circular`: 13 gave no cluster of Rci-type sites in the search region of any recombinase gene (7 of them are in plasmids without any recombinase hit), 3 have the nearest recombinase gene 1.2–2.6 kb from the sites, 2 have too few distinct sites for a 10-bp core, and 4 are called with fewer sites than the motif count. In the 605 called held-out loci the recombinase gene is 12–972 bp from the outermost site (median 51, 99% within 468 bp, 4 loci beyond 500 bp), and 21 loci span the first base of the sequence.
+Of the 22 held-out paired and convergent loci that are not called in full with `--circular`: 13 have no recombinase gene within the 5-kb search distance (6 are in plasmids without any recombinase hit; in the other 7 the nearest hit is more than 20 kb from the sites), 3 have the nearest recombinase gene 1.2–2.6 kb from the sites, 2 have too few distinct sites for a 10-bp core, and 4 are called with fewer sites than the motif count. In the 605 called held-out loci the recombinase gene is 12–972 bp from the outermost site (median 51, 99% within 468 bp, 4 loci beyond 500 bp), and 21 loci span the first base of the sequence.
 
 ### Random plasmids
 
