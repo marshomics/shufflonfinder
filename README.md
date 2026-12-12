@@ -41,7 +41,7 @@ The pipeline also lists inverted-repeat pairs, found with EMBOSS `einverted`, th
 
 9. **Plots.** One PNG and one SVG per window: recognition sites (black) and inverted repeats (one colour per pair) above the gene line, CDS and recombinase on it, invertible segments below.
 
-10. **KOfamscan on IR-overlapping CDS** (optional, `--ko-profiles-dir`) extracts the proteins of CDS that overlap an inverted repeat or recognition site in any window and runs KOfamscan on them.
+10. **KOfamscan on IR-overlapping CDS** (optional, `--ko-profiles-dir`) extracts the proteins of CDS that overlap an inverted repeat or recognition site in any window and runs KOfamscan on them. The proteins of all samples of a run are searched in one `exec_annotation` call and the results are written per sample (see [KOfamscan](#kofamscan)).
 
 
 ## Prerequisites
@@ -113,6 +113,9 @@ shufflonfinder --sample-sheet samples.tsv --outdir results/
 
 # With KO annotation of IR-overlapping CDS
 shufflonfinder --input-fasta genomes/ --outdir results/ --ko-profiles-dir ko_profiles/
+
+# The same, assigning KOs at 75% of the KOfam score thresholds
+shufflonfinder --input-fasta genomes/ --outdir results/ --ko-profiles-dir ko_profiles/ --ko-threshold-scale 0.75
 ```
 
 
@@ -185,6 +188,8 @@ Inverted-repeat pairs (inverton-like windows and display only)
 
 --skip-prokka             Use <name>.faa / <name>.gff next to each input FASTA instead of running Prokka
 --ko-profiles-dir PATH    KOfamscan profile directory (must contain profiles/ and ko_list)
+--ko-threshold-scale FLOAT
+                          Multiply the KOfam score thresholds by this value (exec_annotation --threshold-scale; default: 1.0)
 -v                        Debug messages (default level is INFO)
 -q                        Errors only
 ```
@@ -248,6 +253,15 @@ All `.tsv` tables in `04_inverted_repeats/` and `05_shufflon_filter/` use 0-base
 `05_shufflon_filter/IR_clusters.tsv` — IR pairs grouped by proximity, with `cluster_id`.
 
 Window GFFs: `inverted_repeat` features are named `inverted_repeat_NN_FOR` / `_REV`; FOR and REV are the left and right arm of one pairwise alignment, not the orientation of a site. `recognition_site` features carry the site orientation in the strand column and `core_motif`, `cluster_id`, `site_index`, `shufflon_class` and `call` as attributes. `invertible_segment` features run from the start of one site to the end of the next.
+
+
+## KOfamscan
+
+With `--ko-profiles-dir`, the proteins of CDS that overlap an inverted repeat or a recognition site in a shufflon-like or inverton-like window are annotated with KOfamscan (`exec_annotation -f detail`). Per sample, `07_shufflon_windows/` then holds `<sample_id>_ir_cds.faa` (the proteins), `<sample_id>_ir_cds_kofamscan.txt` (the KOfamscan output) and `<sample_id>_ir_cds_ko.tsv` (one row per CDS and window category, with the best-scoring KO whose score reaches the threshold in `ko_accession`).
+
+An `exec_annotation` call searches all KO profiles (about 28,000), however few proteins it is given, so it takes about half a CPU-hour even for one protein. The proteins of all samples of a run are therefore searched in one call and the output is split by sample. KOfamscan runs `hmmsearch -T 0` for every profile and assigns a KO by comparing the bit score of a hit with the KO's score threshold. Bit scores do not depend on the other proteins in the query, so the assignments are the same as with one call per sample. The E-values in `<sample_id>_ir_cds_kofamscan.txt` do depend on the number of proteins searched together; they are not used for the assignment. If the combined call fails, KOfamscan is run per sample. Its intermediate files go to a temporary directory under `--outdir`, which is removed afterwards.
+
+`--ko-threshold-scale` multiplies every KO score threshold (`exec_annotation --threshold-scale`). A hit is marked `*` and its KO assigned when its score is at least the scaled threshold; the `thrshld` column of the KOfamscan output still shows the unscaled threshold. Values below 1 assign more KOs at lower stringency.
 
 
 ## HMM profiles
@@ -417,6 +431,7 @@ shufflonfinder/
 ├── tests/
 │   ├── test_units.py            # Unit tests (pytest)
 │   ├── test_sites.py            # Unit tests of site discovery and the shufflon call
+│   ├── test_kofamscan.py        # Unit tests of the KOfamscan step
 │   ├── validate_reference.py    # Acceptance test against curated sites
 │   └── data/                    # Curated R64 and TP114 recognition sites
 ├── pyproject.toml

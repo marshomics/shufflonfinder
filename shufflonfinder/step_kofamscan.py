@@ -1,9 +1,15 @@
 """Step 9: KOfamscan annotation of IR-overlapping CDS.
 
 Extracts protein sequences for CDS that overlap at least one inverted
-repeat within shufflon-like or inverton-like windows, runs KOfamscan
-(exec_annotation) on that subset, and produces a combined output table
-with Prokka annotation, KO accession, and window category.
+repeat or recognition site within shufflon-like or inverton-like
+windows, runs KOfamscan (exec_annotation) on that subset, and produces
+a combined output table with Prokka annotation, KO accession, and window
+category.
+
+One exec_annotation run searches every KO profile (about 28,000) however
+few proteins it is given, so the proteins of all samples of a pipeline
+run are searched together (:func:`run_kofamscan_for_samples`) and the
+results are split back into the per-sample files.
 """
 
 import csv
@@ -11,6 +17,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 
 import pandas as pd
 
@@ -245,6 +252,7 @@ def run_kofamscan(
     cpus: int = 4,
     tmp_dir: str | None = None,
     label: str = "",
+    threshold_scale: float = 1.0,
 ) -> str:
     """Run KOfamscan (exec_annotation) on a protein FASTA.
 
@@ -255,6 +263,12 @@ def run_kofamscan(
         cpus: Number of parallel workers for hmmsearch.
         tmp_dir: Temporary directory for exec_annotation intermediates.
         label: Label for log messages.
+        threshold_scale: Factor applied to the KO score thresholds
+            (exec_annotation ``-T``/``--threshold-scale``).  A hit is
+            marked ``*`` (KO assigned) when its score is at least the
+            scaled threshold; the ``thrshld`` column of the output still
+            shows the unscaled threshold.  Not passed when 1.0, the
+            exec_annotation default.
 
     Returns:
         Path to the output file.
@@ -270,6 +284,8 @@ def run_kofamscan(
         "--cpu", str(cpus),
         "-o", output_path,
     ]
+    if threshold_scale != 1.0:
+        cmd.extend(["-T", f"{threshold_scale:g}"])
     if tmp_dir:
         ensure_dir(tmp_dir)
         cmd.extend(["--tmp-dir", tmp_dir])
@@ -347,6 +363,7 @@ def run_ir_cds_kofamscan(
     ko_profiles_dir: str,
     outdir: str,
     cpus: int = 4,
+    threshold_scale: float = 1.0,
 ) -> pd.DataFrame:
     """Full IR-CDS KOfamscan workflow for one sample.
 
@@ -363,6 +380,7 @@ def run_ir_cds_kofamscan(
         ko_profiles_dir: KOfamscan profile directory.
         outdir: Output directory (within 07_shufflon_windows).
         cpus: Thread count for exec_annotation.
+        threshold_scale: Factor applied to the KO score thresholds.
 
     Returns:
         The combined IR-CDS KO DataFrame.
@@ -401,6 +419,7 @@ def run_ir_cds_kofamscan(
             run_kofamscan(
                 fasta_path, kofamscan_path, ko_profiles_dir,
                 cpus=cpus, tmp_dir=tmp_dir, label=sample_id,
+                threshold_scale=threshold_scale,
             )
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -412,6 +431,182 @@ def run_ir_cds_kofamscan(
     logger.info("Wrote IR-CDS KO table: %s", table_path)
 
     return table
+
+
+# -----------------------------------------------------------------------
+# One KOfamscan run for several samples
+# -----------------------------------------------------------------------
+
+def _split_detail_output(
+    path: str,
+    names: dict[str, tuple[int, str]],
+) -> tuple[list[str], dict[int, list[str]]]:
+    """Split a detail-format KOfamscan output by sample.
+
+    ``names`` maps each query name of the combined FASTA to (sample
+    index, locus tag).  Returns the header lines and, per sample index,
+    the hit lines with the query name replaced by the locus tag.
+    """
+    header: list[str] = []
+    lines: dict[int, list[str]] = {}
+    with open(path) as fh:
+        for line in fh:
+            if line.startswith("#"):
+                header.append(line)
+                continue
+            parts = line[1:].split()
+            if not parts or parts[0] not in names:
+                if line.strip():
+                    logger.debug("KOfamscan line with an unknown query name: %s", line.rstrip())
+                continue
+            index, tag = names[parts[0]]
+            lines.setdefault(index, []).append(line[:1] + line[1:].replace(parts[0], tag, 1))
+    return header, lines
+
+
+def run_ir_cds_kofamscan_batch(
+    jobs: list[dict],
+    ko_profiles_dir: str,
+    work_root: str,
+    cpus: int = 4,
+    threshold_scale: float = 1.0,
+) -> dict[str, pd.DataFrame]:
+    """Run KOfamscan once for the IR-overlapping CDS of several samples.
+
+    exec_annotation runs hmmsearch with ``-T 0`` for every KO profile, so
+    every hit with a bit score of at least 0 is reported, and it assigns
+    a KO by comparing the bit score with the KO's score threshold.  Bit
+    scores do not depend on the other proteins in the query file, so one
+    run on the proteins of all samples assigns the same KOs as one run
+    per sample.  It costs about as much as a single run, because each run
+    searches all ~28,000 profiles however few proteins it is given.  The
+    E-values in the raw output do depend on the number of query proteins
+    (hmmsearch scales them with the size of the target set).
+
+    Args:
+        jobs: One dict per sample with keys ``sample_id``, ``faa_path``,
+            ``shufflon_windows``, ``inverton_windows`` and ``outdir`` (the
+            sample's 07_shufflon_windows directory).
+        ko_profiles_dir: KOfamscan profile directory.
+        work_root: Directory in which a temporary working directory is
+            created (and removed afterwards).
+        cpus: Thread count for exec_annotation.
+        threshold_scale: Factor applied to the KO score thresholds.
+
+    Returns:
+        ``{sample_id: table}``.  The per-sample files are those of
+        :func:`run_ir_cds_kofamscan`: ``<sample>_ir_cds.faa``,
+        ``<sample>_ir_cds_kofamscan.txt`` and ``<sample>_ir_cds_ko.tsv``.
+    """
+    tables: dict[str, pd.DataFrame] = {}
+    prepared = []           # (job, rows, subset FASTA, written locus tags)
+    for job in jobs:
+        sample_id, outdir = job["sample_id"], job["outdir"]
+        ensure_dir(outdir)
+        rows = (identify_ir_cds_in_windows(job["shufflon_windows"], "shufflon_like")
+                + identify_ir_cds_in_windows(job["inverton_windows"], "inverton_like"))
+        if not rows:
+            logger.info("No IR-overlapping CDS found for %s", sample_id)
+            table = build_ir_cds_ko_table([], None)
+            table.to_csv(os.path.join(outdir, f"{sample_id}_ir_cds_ko.tsv"), sep="\t", index=False)
+            tables[sample_id] = table
+            continue
+        fasta_path = os.path.join(outdir, f"{sample_id}_ir_cds.faa")
+        written = extract_ir_cds_fasta(rows, job["faa_path"], fasta_path)
+        logger.info(
+            "Extracted %d IR-CDS proteins for %s (%d unique locus tags)",
+            len(written), sample_id, len({r["locus_tag"] for r in rows}),
+        )
+        prepared.append((job, rows, fasta_path, written))
+
+    work = tempfile.mkdtemp(prefix=".kofamscan_", dir=work_root)
+    try:
+        # Query names carry a sample index: locus tags need not be unique
+        # across samples.
+        combined = os.path.join(work, "ir_cds_all_samples.faa")
+        names: dict[str, tuple[int, str]] = {}
+        with open(combined, "w") as out:
+            for index, (_, _, fasta_path, written) in enumerate(prepared):
+                if not written:
+                    continue
+                proteins = _parse_faa(fasta_path)
+                for tag in sorted(written):
+                    name = f"q{index:07d}_{tag}"
+                    names[name] = (index, tag)
+                    out.write(f">{name}\n{proteins[tag]}\n")
+
+        header: list[str] = []
+        hits: dict[int, list[str]] = {}
+        if names:
+            n_samples = len({index for index, _ in names.values()})
+            logger.info(
+                "KOfamscan: %d proteins of %d sample(s) in one run (threshold scale %g)",
+                len(names), n_samples, threshold_scale,
+            )
+            raw = os.path.join(work, "kofamscan_all_samples.txt")
+            run_kofamscan(
+                combined, raw, ko_profiles_dir, cpus=cpus,
+                tmp_dir=os.path.join(work, "tmp"),
+                label=f"{n_samples} sample(s)", threshold_scale=threshold_scale,
+            )
+            header, hits = _split_detail_output(raw, names)
+
+        for index, (job, rows, _, written) in enumerate(prepared):
+            sample_id, outdir = job["sample_id"], job["outdir"]
+            kofamscan_path = None
+            if written:
+                kofamscan_path = os.path.join(outdir, f"{sample_id}_ir_cds_kofamscan.txt")
+                with open(kofamscan_path, "w") as fh:
+                    fh.writelines(header + hits.get(index, []))
+            table = build_ir_cds_ko_table(rows, kofamscan_path)
+            table.to_csv(os.path.join(outdir, f"{sample_id}_ir_cds_ko.tsv"), sep="\t", index=False)
+            tables[sample_id] = table
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return tables
+
+
+def run_kofamscan_for_samples(
+    jobs: list[dict],
+    ko_profiles_dir: str,
+    work_root: str,
+    cpus: int = 4,
+    threshold_scale: float = 1.0,
+) -> dict[str, Exception]:
+    """KOfamscan for the IR-overlapping CDS of several samples.
+
+    Runs :func:`run_ir_cds_kofamscan_batch` on all samples.  If that run
+    fails, KOfamscan is run per sample, so that one sample cannot cause
+    the others to fail.
+
+    Returns:
+        ``{sample_id: exception}`` for samples whose KOfamscan failed.
+    """
+    if not jobs:
+        return {}
+    try:
+        run_ir_cds_kofamscan_batch(
+            jobs, ko_profiles_dir, work_root, cpus=cpus, threshold_scale=threshold_scale,
+        )
+        return {}
+    except Exception as exc:  # noqa: BLE001
+        if len(jobs) == 1:
+            return {jobs[0]["sample_id"]: exc}
+        logger.warning(
+            "KOfamscan on the proteins of %d samples together failed (%s); "
+            "running it per sample", len(jobs), exc,
+        )
+    failures: dict[str, Exception] = {}
+    for job in jobs:
+        try:
+            run_ir_cds_kofamscan(
+                job["sample_id"], job["faa_path"], job["shufflon_windows"],
+                job["inverton_windows"], ko_profiles_dir, job["outdir"],
+                cpus=cpus, threshold_scale=threshold_scale,
+            )
+        except Exception as exc:  # noqa: BLE001
+            failures[job["sample_id"]] = exc
+    return failures
 
 
 # -----------------------------------------------------------------------

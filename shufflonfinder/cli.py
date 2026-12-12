@@ -70,7 +70,7 @@ from .step_gff import (
     parse_rna_genes_from_gff,
 )
 from .step_clinker import generate_shufflon_plots
-from .step_kofamscan import run_ir_cds_kofamscan
+from .step_kofamscan import run_kofamscan_for_samples
 
 logger = logging.getLogger("shufflonfinder")
 
@@ -241,6 +241,13 @@ def parse_args(argv=None):
              "inverton-like windows to assign KO accessions.",
     )
     p.add_argument(
+        "--ko-threshold-scale", type=float, default=1.0,
+        help="Multiply the KOfam score thresholds by this value "
+             "(exec_annotation --threshold-scale). A KO is assigned to a "
+             "protein when its score reaches the scaled threshold; values "
+             "below 1 assign KOs at lower stringency (default: 1.0).",
+    )
+    p.add_argument(
         "-v", "--verbose", action="count", default=0,
         help="Print debug messages (default log level is INFO).",
     )
@@ -311,6 +318,18 @@ def main(argv=None):
 
     if args.ko_profiles_dir:
         required_tools.append("exec_annotation")
+        missing = [
+            os.path.join(args.ko_profiles_dir, name)
+            for name, test in (("profiles", os.path.isdir), ("ko_list", os.path.isfile))
+            if not test(os.path.join(args.ko_profiles_dir, name))
+        ]
+        if missing:
+            logger.error("--ko-profiles-dir must contain profiles/ and ko_list; missing: %s",
+                         ", ".join(missing))
+            sys.exit(1)
+    if args.ko_threshold_scale <= 0:
+        logger.error("--ko-threshold-scale must be greater than 0")
+        sys.exit(1)
 
     for tool in required_tools:
         check_tool(tool)
@@ -764,28 +783,27 @@ def main(argv=None):
         for win in all_inverton_windows:
             sample_inverton_wins[win.sample_id].append(win)
 
+        jobs = []
         for sample in samples:
             sid = sample.sample_id
-            sd = sdirs[sid]
             s_wins = sample_shufflon_wins.get(sid, [])
             i_wins = sample_inverton_wins.get(sid, [])
-
             if not s_wins and not i_wins:
                 logger.info("No windows for %s, skipping IR-CDS KOfamscan", sid)
                 continue
-
-            try:
-                run_ir_cds_kofamscan(
-                    sid,
-                    sample.faa_path,
-                    s_wins,
-                    i_wins,
-                    args.ko_profiles_dir,
-                    sd["windows"],
-                    cpus=args.cpus,
-                )
-            except Exception as exc:  # noqa: BLE001
-                mark_failed(sid, "kofamscan", exc)
+            jobs.append(dict(
+                sample_id=sid, faa_path=sample.faa_path,
+                shufflon_windows=s_wins, inverton_windows=i_wins,
+                outdir=sdirs[sid]["windows"],
+            ))
+        # One exec_annotation run for the proteins of all samples (per
+        # sample only if that run fails).
+        ko_failures = run_kofamscan_for_samples(
+            jobs, args.ko_profiles_dir, outdir, cpus=args.cpus,
+            threshold_scale=args.ko_threshold_scale,
+        )
+        for sid, exc in ko_failures.items():
+            mark_failed(sid, "kofamscan", exc)
     else:
         logger.info("STEP 9: KOfamscan — skipped (no --ko-profiles-dir)")
 
